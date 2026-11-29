@@ -212,7 +212,7 @@ var webUiDirectory = Path.Combine(AppContext.BaseDirectory, "WebUi");
 // updated WebUI always gets a new URL, even when the app version is unchanged.
 using var webUiHasher = System.Security.Cryptography.IncrementalHash.CreateHash(
     System.Security.Cryptography.HashAlgorithmName.SHA256);
-foreach (var asset in new[] { "styles.css", "core.js", "server-admin.js", "jobs-mods.js", "config-backups.js", "server-workspace.js" })
+foreach (var asset in new[] { "styles.css", "i18n.js", "core.js", "server-admin.js", "jobs-mods.js", "config-backups.js", "server-workspace.js" })
 {
     var assetPath = Path.Combine(webUiDirectory, asset);
     if (File.Exists(assetPath))
@@ -234,6 +234,7 @@ app.MapGet("/", (HttpContext context) =>
 var webUiAssets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 {
     ["styles.css"] = "text/css; charset=utf-8",
+    ["i18n.js"] = "text/javascript; charset=utf-8",
     ["core.js"] = "text/javascript; charset=utf-8",
     ["server-admin.js"] = "text/javascript; charset=utf-8",
     ["jobs-mods.js"] = "text/javascript; charset=utf-8",
