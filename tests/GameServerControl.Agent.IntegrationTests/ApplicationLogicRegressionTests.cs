@@ -10,6 +10,22 @@ namespace GameServerControl.Agent.IntegrationTests;
 public sealed class ApplicationLogicRegressionTests
 {
     [Fact]
+    public async Task Localization_script_is_available_from_the_agent_webui()
+    {
+        using var factory = new AgentTestFactory();
+        using var client = factory.CreateClientWithToken(AgentTestFactory.AdminToken);
+        using var page = await client.GetAsync("/");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        var html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("/webui/i18n.js?v=", html);
+        Assert.DoesNotContain("__GSC_ASSET_VERSION__", html);
+        using var script = await client.GetAsync("/webui/i18n.js");
+        Assert.Equal(HttpStatusCode.OK, script.StatusCode);
+        Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("globalThis.GSC_I18N", await script.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
     public async Task Permanent_delete_is_admin_only_and_disabled_without_a_dedicated_root()
     {
         using var factory = new AgentTestFactory();
@@ -50,7 +66,10 @@ public sealed class ApplicationLogicRegressionTests
             using var permanent = await admin.PostAsJsonAsync("/api/servers/alpha/delete-completely", new DeleteServerRequest(def.Name, false));
             using var edit = await admin.PutAsJsonAsync("/api/servers/alpha", def with { Name = "New" });
             Assert.Equal(HttpStatusCode.Conflict, remove.StatusCode);
-            Assert.Equal(HttpStatusCode.Conflict, permanent.StatusCode);
+            var permanentBody = await permanent.Content.ReadAsStringAsync();
+            Assert.True(permanent.StatusCode == HttpStatusCode.Conflict,
+                $"Expected HTTP 409 from permanent deletion, got {(int)permanent.StatusCode}: {permanentBody}");
+            Assert.Contains("busy", permanentBody);
             Assert.Equal(HttpStatusCode.Conflict, edit.StatusCode);
             Assert.Equal(def.Name, registry.Get("alpha")!.Name);
             Assert.True(File.Exists(def.GuestExePath));
