@@ -45,3 +45,37 @@ for case in "deploy/linux/install-from-release.sh:GameServerControl-Agent-linux.
     fi
     echo "$installer: checksums validated against valid, tampered, duplicate and missing inputs"
 done
+
+# Test the actual state-copy function embedded in both standalone Agent installers.
+umask 077
+for installer in deploy/linux/install-from-release.sh deploy/linux/install.sh; do
+    awk '/^preserve_agent_state\(\) \{$/ { active = 1 } active { print; if ($0 == "}") exit }' \
+        "$root/$installer" > "$scratch/state-function.sh"
+    grep -q '^preserve_agent_state() {' "$scratch/state-function.sh"
+    source "$scratch/state-function.sh"
+    src="$scratch/state-source"
+    dest="$scratch/state-dest"
+    rm -rf "$src" "$dest"
+    mkdir -p "$src" "$dest"
+    state=(appsettings.json appsettings.json.bak servers.json servers.json.bak tokens.json public-relay.json
+        managed-hosts.json remembered-browsers.json secret-protection.key agent.pfx install-jobs.json
+        diagnostics/server.json pending-deletions/receipt.json Logs/audit/audit-2026-12-03.jsonl)
+    for name in "${state[@]}" obsolete.dll .update-health-token diagnostics/partial.tmp; do
+        mkdir -p "$(dirname "$src/$name")"
+        printf '%s' "fixture:$name" > "$src/$name"
+    done
+    preserve_agent_state "$src" "$dest"
+    for name in "${state[@]}"; do
+        cmp "$src/$name" "$dest/$name"
+        [[ "$(stat -c '%a' "$dest/$name")" == 600 ]]
+    done
+    for name in obsolete.dll .update-health-token diagnostics/partial.tmp; do
+        [[ ! -e "$dest/$name" ]]
+    done
+    rm "$src/agent.pfx"
+    ln -s "$scratch/archive.tar.gz" "$src/agent.pfx"
+    if preserve_agent_state "$src" "$dest"; then
+        echo "State preservation followed a symlink: $installer" >&2; exit 1
+    fi
+    echo "$installer: upgrade state preserved, stale payload excluded and symlink rejected"
+done

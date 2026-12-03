@@ -73,7 +73,8 @@ rejectToken(linuxSourceInstaller, 'GENERATED NEW AGENT API TOKEN', 'Source-build
 requireToken(installer, 'function Set-AgentDirectoryAcl', 'Windows installer must centralize restrictive Agent ACL handling');
 requireToken(installer, 'SYSTEM:(OI)(CI)F', 'Windows Agent ACL must grant SYSTEM');
 requireToken(installer, 'BUILTIN\\Administrators:(OI)(CI)F', 'Windows Agent ACL must grant local Administrators');
-requireBefore(installer, 'Set-AgentDirectoryAcl -Path $agentDir', "$preserve = @('appsettings.json'", 'Existing Windows secret state must be restricted before it is copied/moved during upgrade');
+requireBefore(installer, 'Set-AgentDirectoryAcl -Path $agentDir', 'Move-Item -LiteralPath $agentDir -Destination $previousAgentDir', 'Existing Windows secret state must be restricted before it is moved during upgrade');
+requireBefore(installer, 'Expand-Archive -Path $agentZip -DestinationPath $agentDir', 'Copy-AgentState -Source $previousAgentDir -Destination $agentDir', 'Windows state must be restored directly into the protected replacement directory');
 const newAgentDir = 'New-Item -ItemType Directory -Force -Path $agentDir | Out-Null';
 const newAgentDirIndex = installer.indexOf(newAgentDir);
 const aclAfterNewDirIndex = installer.indexOf('Set-AgentDirectoryAcl -Path $agentDir', newAgentDirIndex + newAgentDir.length);

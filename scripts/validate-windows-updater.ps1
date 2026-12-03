@@ -85,3 +85,50 @@ if (-not $installerSource.Contains('icacls.exe $Path /grant "${serviceAccount}:(
     throw 'Runner payloads must have explicit read/execute rights for their service account.'
 }
 Write-Host 'Windows explicit Agent/Runner file ACL regression contract OK.'
+
+# Exercise the installer state-copy function on an isolated fixture without running the installer.
+$installerTokens = $null
+$installerErrors = $null
+$installerAst = [System.Management.Automation.Language.Parser]::ParseInput(
+    $installerSource, [ref]$installerTokens, [ref]$installerErrors)
+if ($installerErrors.Count -gt 0) { throw 'Windows installer has syntax errors.' }
+$copyFunction = $installerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Copy-AgentState'
+}, $true)
+if ($null -eq $copyFunction) { throw 'Missing Agent state preservation function.' }
+$copy = $copyFunction.Body.GetScriptBlock()
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('gsc-state-test-' + [Guid]::NewGuid().ToString('N'))
+$source = Join-Path $scratch 'source'
+$dest = Join-Path $scratch 'dest'
+try {
+    New-Item -ItemType Directory -Path $source, $dest -Force | Out-Null
+    $state = @('appsettings.json', 'appsettings.json.bak', 'servers.json', 'servers.json.bak',
+        'tokens.json', 'public-relay.json', 'managed-hosts.json', 'remembered-browsers.json',
+        'secret-protection.key', 'agent.pfx', 'install-jobs.json', 'diagnostics/server.json',
+        'pending-deletions/receipt.json', 'Logs/audit/audit-2026-12-03.jsonl')
+    foreach ($name in ($state + @('obsolete.dll', '.update-health-token', 'diagnostics/partial.tmp'))) {
+        $path = Join-Path $source $name
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+        [IO.File]::WriteAllText($path, "fixture:$name")
+    }
+    & $copy -Source $source -Destination $dest
+    foreach ($name in $state) {
+        $path = Join-Path $dest $name
+        if (-not (Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -ne "fixture:$name") {
+            throw "Agent upgrade did not preserve $name"
+        }
+    }
+    foreach ($name in @('obsolete.dll', '.update-health-token', 'diagnostics/partial.tmp')) {
+        if (Test-Path -LiteralPath (Join-Path $dest $name)) { throw "Unexpected preserved payload: $name" }
+    }
+    # Replacing a regular state file with a directory must fail, not silently lose state.
+    Remove-Item -LiteralPath (Join-Path $source 'agent.pfx')
+    New-Item -ItemType Directory -Path (Join-Path $source 'agent.pfx') | Out-Null
+    $refused = $false
+    try { & $copy -Source $source -Destination $dest } catch { $refused = $true }
+    if (-not $refused) { throw 'State preservation accepted an invalid state file.' }
+} finally {
+    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host 'Windows upgrade state preservation fixture passed.'

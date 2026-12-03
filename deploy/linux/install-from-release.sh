@@ -40,6 +40,55 @@ verify_release_checksum() {
 }
 
 
+# Preserve only committed Agent state. Refuse links/special files instead of
+# following paths out of the Agent directory while running as root.
+preserve_agent_state() {
+    local source="$1" destination="$2" name path target dir pattern part
+    local -a parts
+    [[ -d "$source" && ! -L "$source" && -d "$destination" && ! -L "$destination" ]] || {
+        echo "Agent state copy requires real source and destination directories." >&2; return 1;
+    }
+    for name in appsettings.json appsettings.json.bak servers.json servers.json.bak tokens.json tokens.json.bak public-relay.json public-relay.json.bak managed-hosts.json managed-hosts.json.bak remembered-browsers.json remembered-browsers.json.bak secret-protection.key agent.pfx install-jobs.json install-jobs.json.bak; do
+        path="$source/$name"
+        [[ -e "$path" || -L "$path" ]] || continue
+        [[ -f "$path" && ! -L "$path" ]] || { echo "Invalid Agent state file: $path" >&2; return 1; }
+        target="$destination/$name"
+        [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || {
+            echo "Invalid state destination: $target" >&2; return 1;
+        }
+        install -m 600 -- "$path" "$target" || return 1
+    done
+    for dir in diagnostics pending-deletions Logs/audit; do
+        pattern='*.json'
+        [[ "$dir" != Logs/audit ]] || pattern='audit-*.jsonl'
+        path="$source"
+        target="$destination"
+        IFS=/ read -r -a parts <<< "$dir"
+        for part in "${parts[@]}"; do
+            path="$path/$part"
+            target="$target/$part"
+            [[ -e "$path" || -L "$path" ]] || break
+            [[ -d "$path" && ! -L "$path" ]] || { echo "Invalid Agent state directory: $path" >&2; return 1; }
+            [[ ! -L "$target" && ( ! -e "$target" || -d "$target" ) ]] || {
+                echo "Invalid state destination: $target" >&2; return 1;
+            }
+            mkdir -p -m 700 -- "$target" || return 1
+        done
+        [[ "$path" == "$source/$dir" && -d "$path" && ! -L "$path" ]] || continue
+        for path in "$source/$dir/"$pattern; do
+            [[ -e "$path" || -L "$path" ]] || continue
+            [[ -f "$path" && ! -L "$path" ]] || { echo "Invalid Agent state file: $path" >&2; return 1; }
+            name="$(basename -- "$path")"
+            target="$destination/$dir/$name"
+            [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || {
+                echo "Invalid state destination: $target" >&2; return 1;
+            }
+            install -m 600 -- "$path" "$target" || return 1
+        done
+    done
+    return 0
+}
+
 echo "GameServerControl installer (Linux)"
 echo "-----------------------------------"
 echo "Repository: $REPO"
@@ -147,12 +196,9 @@ fi
 step "Installing into $INSTALL_DIR"
 preserve_dir="$tmp_dir/preserved"
 mkdir -p "$preserve_dir"
-for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do
-    if [[ -f "$INSTALL_DIR/$f" ]]; then
-        cp "$INSTALL_DIR/$f" "$preserve_dir/$f"
-        skip "Preserving $f"
-    fi
-done
+if [[ -d "$INSTALL_DIR" ]]; then
+    preserve_agent_state "$INSTALL_DIR" "$preserve_dir" || fail "Could not preserve Agent state; existing installation was not replaced."
+fi
 
 # Rollback previous Agent payload: keep the complete old directory until the replacement service is healthy.
 rm -rf "$PREVIOUS_DIR"
@@ -166,11 +212,7 @@ mkdir -p "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 tar -xzf "$tmp_dir/agent.tar.gz" -C "$INSTALL_DIR"
 
-for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do
-    if [[ -f "$preserve_dir/$f" ]]; then
-        cp "$preserve_dir/$f" "$INSTALL_DIR/$f"
-    fi
-done
+preserve_agent_state "$preserve_dir" "$INSTALL_DIR" || fail "Could not restore Agent state; inspect the previous installation."
 
 if [[ ! -f "$INSTALL_DIR/appsettings.json" ]] && [[ -f "$INSTALL_DIR/appsettings.json.example" ]]; then
     cp "$INSTALL_DIR/appsettings.json.example" "$INSTALL_DIR/appsettings.json"

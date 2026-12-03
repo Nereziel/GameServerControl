@@ -81,7 +81,7 @@ The installer:
 - installs the shared Runner payload; the Agent provisions one `GameServerControlRunner_<hash>` virtual-account service per Windows BareMetal server when needed,
 - installs the small Windows tray helper when the release contains it,
 - registers the tray helper for the current user's Windows sign-in,
-- preserves `appsettings.json`, `servers.json` and `tokens.json` during updates,
+- preserves Agent configuration, encrypted state and its backups, TLS certificate, remembered-browser records, installation history, diagnostics, audit logs and deletion recovery receipts during updates,
 - creates a desktop shortcut to `http://localhost:5099/`,
 - creates an external updater helper so the Agent can safely update itself.
 
@@ -118,6 +118,16 @@ The first successful start generates and persists an API token in:
 ```text
 C:\GameServerControl\Agent\appsettings.json
 ```
+
+### Editing protected Windows configuration
+
+The Agent runs as LocalSystem. Its configuration and executable directory must not be writable by ordinary accounts; DPAPI machine scope alone does not provide per-user isolation. An unelevated editor can receive Access denied even if the signed-in user belongs to Administrators. To edit an existing installation without weakening permissions, open **PowerShell as Administrator** and run:
+
+```powershell
+notepad.exe 'C:\GameServerControl\Agent\appsettings.json'
+```
+
+Use your actual installation path if customized. Do not grant `Users` or `Everyone` recursive access or take ownership of the entire directory merely to edit this file. Keep a protected backup of the configuration before editing. The same restriction applies to Agent backups; the per-server Runner ACLs are separate and must not be modified.
 
 ## Linux install
 
