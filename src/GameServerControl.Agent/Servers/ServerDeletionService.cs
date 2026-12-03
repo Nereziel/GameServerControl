@@ -80,48 +80,79 @@ public sealed class ServerDeletionService
         if (def.HostingMode != HostingMode.BareMetal)
             return Fail("unsupported_hosting_mode", "Complete file deletion is only supported for servers running on this machine. Hyper-V guest files are not deleted from the host.");
 
-        if (!TryValidateDeleteRoot(def, out var deleteRoot, out var validationError))
+        PermanentDeletionIntent? receipt;
+        try { receipt = _store.PendingPermanentDeletion(def.Id); }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not read permanent deletion receipt for {Id}", id);
+            return Fail("delete_recovery_unavailable", "Could not read previous deletion state. Check the Agent log before retrying.");
+        }
+
+        if (!TryValidateDeleteRoot(def, out var deleteRoot, out var validationError, allowMissingJavaExecutable: receipt is not null))
             return Fail("unsafe_path", validationError!);
 
-        if (!Directory.Exists(deleteRoot) || ContainsReparsePoint(deleteRoot))
-            return Fail("unsafe_path", "The server folder must exist and must not contain symbolic links or reparse points.");
+        bool recoverMetadataOnly;
+        try
+        {
+            recoverMetadataOnly = !Directory.Exists(deleteRoot) &&
+                receipt is not null && receipt.Matches(def, deleteRoot) &&
+                PermanentDeletionJournal.ConfirmedMissing(deleteRoot);
+            if (!recoverMetadataOnly &&
+                (!TryValidateDeleteRoot(def, out _, out validationError) ||
+                 !Directory.Exists(deleteRoot) || ContainsReparsePoint(deleteRoot)))
+                return Fail("unsafe_path", validationError ?? "The server folder must exist and must not contain symbolic links or reparse points.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not verify deletion path for {Id}", id);
+            return Fail("unsafe_path", "The server folder could not be safely verified.");
+        }
         if (!BackupLocationIsSafe(deleteRoot, out var rootError))
             return Fail("unsafe_backup_path", rootError!);
 
         // Stop log tail first so it cannot keep the log file open during deletion.
         _tail.Stop(id);
 
-        // Stop the game process, but do not stop a VM (BareMetal is enforced above).
-        var stop = await _orchestrator.StopCoreAsync(id, stopVm: false, force: false, ct);
-        if (!stop.Success)
-            return Fail("stop_failed", "Server could not be stopped: " + stop.Message);
+        var backupCreated = recoverMetadataOnly && receipt!.BackupCreated;
+        if (recoverMetadataOnly && request.CreateFinalBackup && !backupCreated)
+            return Fail("backup_unavailable", "The previous deletion removed the server folder without a final backup. Disable final backup to finish removing the definition; no files will be deleted.");
 
-        // Verify independently that the executable process is really gone before deleting files.
-        var (processCheckOk, remainingPid) = await _local.FindProcessAsync(def, ct);
-        if (!processCheckOk)
-            return Fail("stop_unverified", "GameServerControl could not verify that the server process stopped. No files were deleted.");
-        if (remainingPid is not null)
-            return Fail("still_running", $"Server process is still running (PID {remainingPid}). No files were deleted.");
-
-        var backupCreated = false;
-        if (request.CreateFinalBackup)
+        // A recovery request can finish metadata cleanup only. It never repeats
+        // a recursive filesystem deletion or tries to back up an absent folder.
+        if (!recoverMetadataOnly)
         {
-            if (def.SaveDirs is null || def.SaveDirs.Length == 0)
-                return Fail("backup_unavailable", "Final backup was requested, but this server has no save folders configured. Disable final backup or configure save folders first.");
 
-            if (!BackupLocationIsSafe(deleteRoot, out var backupError))
-                return Fail("unsafe_backup_path", backupError!);
+            // Stop the game process, but do not stop a VM (BareMetal is enforced above).
+            var stop = await _orchestrator.StopCoreAsync(id, stopVm: false, force: false, ct);
+            if (!stop.Success)
+                return Fail("stop_failed", "Server could not be stopped: " + stop.Message);
 
-            var backup = await _backups.CreatePreUpdateAsync(id, ct);
-            if (!backup.Success)
-                return Fail("backup_failed", "Final backup failed, so deletion was cancelled: " + backup.Message);
-            backupCreated = true;
+            // Verify independently that the executable process is really gone before deleting files.
+            var (processCheckOk, remainingPid) = await _local.FindProcessAsync(def, ct);
+            if (!processCheckOk)
+                return Fail("stop_unverified", "GameServerControl could not verify that the server process stopped. No files were deleted.");
+            if (remainingPid is not null)
+                return Fail("still_running", $"Server process is still running (PID {remainingPid}). No files were deleted.");
+
+            if (request.CreateFinalBackup)
+            {
+                if (def.SaveDirs is null || def.SaveDirs.Length == 0)
+                    return Fail("backup_unavailable", "Final backup was requested, but this server has no save folders configured. Disable final backup or configure save folders first.");
+
+                if (!BackupLocationIsSafe(deleteRoot, out var backupError))
+                    return Fail("unsafe_backup_path", backupError!);
+
+                var backup = await _backups.CreatePreUpdateAsync(id, ct);
+                if (!backup.Success)
+                    return Fail("backup_failed", "Final backup failed, so deletion was cancelled: " + backup.Message);
+                backupCreated = true;
+            }
         }
 
         // Prevent Windows Runner autostart and remove its ACL/service state
         // before deleting files. Keep the deprovision fence until removal ends.
         var deprovisioned = false;
-        var filesDeleted = false;
+        var filesDeleted = recoverMetadataOnly;
         var definitionRemoved = false;
         var relayRemoved = false;
         try
@@ -134,24 +165,34 @@ public sealed class ServerDeletionService
                 deprovisioned = true;
             }
 
-            // A second check closes the window while the backup was made.
-            if (!TryValidateDeleteRoot(def, out var checkedRoot, out var error) ||
-                !PathsEqual(checkedRoot, deleteRoot) || !Directory.Exists(deleteRoot) ||
-                ContainsReparsePoint(deleteRoot))
-                return Fail("unsafe_path", error ?? "Server folder changed during deletion.");
+            // Stage Relay removal before irreversible filesystem or registry work.
+            // Failed remote deletes are persisted for automatic retry.
+            relayRemoved = await _removal.StageRelayAsync(id, ct);
             ct.ThrowIfCancellationRequested();
 
-            // Once destructive work starts, finish local bookkeeping even if
-            // the HTTP client disconnects. A registry mutation cannot overlap
-            // this operation for the same server through the lifecycle gate.
-            NormalizeAttributes(deleteRoot);
-            Directory.Delete(deleteRoot, recursive: true);
-            filesDeleted = true;
-            if (!_store.Delete(id))
+            if (!_store.CommitPermanentDeletion(def, deleteRoot, backupCreated, recoverMetadataOnly,
+                verify: () =>
+                {
+                    if (!TryValidateDeleteRoot(def, out var checkedRoot, out var error, allowMissingJavaExecutable: recoverMetadataOnly) ||
+                        !PathsEqual(checkedRoot, deleteRoot) ||
+                        (recoverMetadataOnly
+                            ? !PermanentDeletionJournal.ConfirmedMissing(deleteRoot)
+                            : !Directory.Exists(deleteRoot) || ContainsReparsePoint(deleteRoot)))
+                        throw new InvalidOperationException(error ?? "Server folder changed during deletion.");
+                    ct.ThrowIfCancellationRequested();
+                },
+                removeFiles: () =>
+                {
+                    // Once the receipt is durable, finish local bookkeeping even
+                    // if the HTTP client disconnects.
+                    NormalizeAttributes(deleteRoot);
+                    Directory.Delete(deleteRoot, recursive: true);
+                    filesDeleted = true;
+                }))
                 return new DeleteServerResult(false, "definition_delete_failed",
                     "Server files were deleted but the definition could not be removed.", deleteRoot, backupCreated);
             definitionRemoved = true;
-            relayRemoved = await _removal.CompleteAsync(id);
+            _removal.Complete(id);
         }
         catch (Exception ex)
         {
@@ -174,6 +215,10 @@ public sealed class ServerDeletionService
             return new DeleteServerResult(true, "deleted_relay_cleanup_pending",
                 "Server files and definition removed. Public relay cleanup is queued for retry.", deleteRoot, backupCreated);
 
+        if (recoverMetadataOnly)
+            return new DeleteServerResult(true, "deletion_recovered",
+                "Completed previous server deletion. The original folder was already absent; no files were deleted during recovery.", deleteRoot, backupCreated);
+
         return new DeleteServerResult(true, "deleted",
             backupCreated
                 ? "Server stopped, final backup created, server folder deleted, and definition removed."
@@ -181,7 +226,7 @@ public sealed class ServerDeletionService
             deleteRoot, backupCreated);
     }
 
-    private bool TryValidateDeleteRoot(ServerDef def, out string deleteRoot, out string? error)
+    private bool TryValidateDeleteRoot(ServerDef def, out string deleteRoot, out string? error, bool allowMissingJavaExecutable = false)
     {
         deleteRoot = "";
         error = null;
@@ -230,7 +275,7 @@ public sealed class ServerDeletionService
             // Require the configured executable to live inside the directory being deleted.
             var exe = Path.GetFullPath(def.GuestExePath);
             var javaServer = def.GameType == GameType.Minecraft && def.GameProfileKey != "minecraft-bedrock";
-            if (javaServer ? !File.Exists(Path.Combine(deleteRoot, "server.jar")) : (!IsSameOrChild(exe, deleteRoot) || PathsEqual(exe, deleteRoot)))
+            if (javaServer ? !allowMissingJavaExecutable && !File.Exists(Path.Combine(deleteRoot, "server.jar")) : (!IsSameOrChild(exe, deleteRoot) || PathsEqual(exe, deleteRoot)))
             {
                 error = "The configured server executable is not inside the server folder. Refusing recursive deletion.";
                 return false;
