@@ -17,12 +17,12 @@ public sealed class ServerRemovalCleanup(
     public Task PrepareAsync(string id, CancellationToken ct)
         => scheduler.RemoveForDeletedServerAsync(id, ct);
 
-    public async Task CompleteAsync(string id)
+    public async Task<bool> CompleteAsync(string id)
     {
         tail.Stop(id);
         tracker.Remove(id);
         updates.Remove(id);
         alerts.Remove(id);
-        await relay.RemoveServerAsync(id, CancellationToken.None);
+        return await relay.RemoveServerAsync(id, CancellationToken.None);
     }
 }

@@ -121,6 +121,9 @@ public sealed class ServerDeletionService
         // Prevent Windows Runner autostart and remove its ACL/service state
         // before deleting files. Keep the deprovision fence until removal ends.
         var deprovisioned = false;
+        var filesDeleted = false;
+        var definitionRemoved = false;
+        var relayRemoved = false;
         try
         {
             await _removal.PrepareAsync(id, ct);
@@ -143,20 +146,33 @@ public sealed class ServerDeletionService
             // this operation for the same server through the lifecycle gate.
             NormalizeAttributes(deleteRoot);
             Directory.Delete(deleteRoot, recursive: true);
+            filesDeleted = true;
             if (!_store.Delete(id))
                 return new DeleteServerResult(false, "definition_delete_failed",
                     "Server files were deleted but the definition could not be removed.", deleteRoot, backupCreated);
-            await _removal.CompleteAsync(id);
+            definitionRemoved = true;
+            relayRemoved = await _removal.CompleteAsync(id);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Permanent deletion failed for {Id}", id);
-            return Fail("delete_failed", "Deletion did not complete. Check the Agent log and server folder before retrying.");
+            if (definitionRemoved)
+                return new DeleteServerResult(false, "cleanup_failed",
+                    "Server files and definition were removed, but cleanup could not be completed. Check the Agent log.", deleteRoot, backupCreated);
+            if (filesDeleted)
+                return new DeleteServerResult(false, "definition_delete_failed",
+                    "Server files were removed, but definition removal did not complete. Check the Agent log before retrying.", deleteRoot, backupCreated);
+            return new DeleteServerResult(false, "delete_failed",
+                "Deletion did not complete. Check the Agent log and server folder before retrying.", null, backupCreated);
         }
         finally
         {
             if (deprovisioned) _runners.CompleteDeprovision(id);
         }
+
+        if (!relayRemoved)
+            return new DeleteServerResult(true, "deleted_relay_cleanup_pending",
+                "Server files and definition removed. Public relay cleanup is queued for retry.", deleteRoot, backupCreated);
 
         return new DeleteServerResult(true, "deleted",
             backupCreated

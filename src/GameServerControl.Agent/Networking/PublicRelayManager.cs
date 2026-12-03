@@ -14,6 +14,7 @@ namespace GameServerControl.Agent.Networking;
 public sealed class PublicRelayManager
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private readonly HttpClient _http;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -34,6 +35,8 @@ public sealed class PublicRelayManager
     private readonly SemaphoreSlim _mutationGate = new(1, 1);
     private readonly ConcurrentDictionary<string, string> _lastApplied = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, PublicRelayServerSettings> _settings;
+    private readonly HashSet<string> _pendingDeletes;
+    private int _retryCursor;
 
     private sealed record StoredGlobalSettings(
         string Url,
@@ -54,10 +57,16 @@ public sealed class PublicRelayManager
     {
         public StoredGlobalSettings? Global { get; set; }
         public Dictionary<string, PublicRelayServerSettings>? Servers { get; set; }
+        public string[]? PendingDeletes { get; set; }
     }
 
     public PublicRelayManager(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<PublicRelayManager> logger)
+        : this(cfg, env, registry, logger, Http) { }
+
+    public PublicRelayManager(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry,
+        ILogger<PublicRelayManager> logger, HttpClient http)
     {
+        _http = http;
         _registry = registry;
         _logger = logger;
         _relayNodeId = (cfg["Agent:PublicRelay:NodeId"] ?? "").Trim().ToLowerInvariant();
@@ -70,6 +79,7 @@ public sealed class PublicRelayManager
 
         var state = LoadState();
         _settings = new Dictionary<string, PublicRelayServerSettings>(state.Servers ?? new(), StringComparer.OrdinalIgnoreCase);
+        _pendingDeletes = new HashSet<string>(state.PendingDeletes ?? [], StringComparer.OrdinalIgnoreCase);
         if (state.Global is not null)
         {
             _baseUrl = state.Global.Url.TrimEnd('/');
@@ -113,6 +123,11 @@ public sealed class PublicRelayManager
             error = "Public relay is not configured on this Agent.";
         }
 
+        int pending;
+        lock (_stateGate) pending = _pendingDeletes.Count;
+        if (pending > 0)
+            error = (error is null ? "" : error + " ") + $"{pending} public relay route removal(s) pending retry.";
+
         return new PublicRelayGlobalStatus(
             global.Configured,
             reachable,
@@ -133,6 +148,7 @@ public sealed class PublicRelayManager
             var currentGlobal = SnapshotGlobal();
             var candidateGlobal = CandidateGlobal(currentGlobal, settings);
             ValidateGlobal(candidateGlobal);
+            ValidatePendingConnectionChange(currentGlobal, candidateGlobal);
 
             var connectionChanged = !string.Equals(currentGlobal.Url, candidateGlobal.Url, StringComparison.OrdinalIgnoreCase) ||
                                     !string.Equals(currentGlobal.ApiToken, candidateGlobal.ApiToken, StringComparison.Ordinal);
@@ -216,6 +232,7 @@ public sealed class PublicRelayManager
             var currentGlobal = SnapshotGlobal();
             var candidateGlobal = CandidateGlobal(currentGlobal, settings);
             ValidateGlobal(candidateGlobal);
+            ValidatePendingConnectionChange(currentGlobal, candidateGlobal);
 
             var serverSettings = new PublicRelayServerSettings(settings.Enabled, settings.PublicPorts);
             var target = ResolveTargetAddress(candidateGlobal.TargetAddress);
@@ -241,34 +258,128 @@ public sealed class PublicRelayManager
             }
             _lastApplied.Clear();
 
-            await EnsureForServerAsync(def, serverRunning, ct);
+            await EnsureForServerCoreAsync(def, serverRunning, ct);
             return await GetStatusAsync(serverId, ct);
         }
         finally { _mutationGate.Release(); }
     }
 
-    public async Task RemoveServerAsync(string serverId, CancellationToken ct = default)
+    /// <summary>Persist deletion intent before the first network attempt. False means cleanup is queued.</summary>
+    public async Task<bool> RemoveServerAsync(string serverId, CancellationToken ct = default)
     {
         await _mutationGate.WaitAsync(ct);
         try
         {
+            var global = SnapshotGlobal();
+            var routeId = RelayRouteId(serverId);
             lock (_stateGate)
             {
-                if (_settings.Remove(serverId)) SaveStateLocked();
+                var hadSettings = _settings.Remove(serverId, out var previous);
+                var added = global.Configured && _pendingDeletes.Add(routeId);
+                if (hadSettings || added)
+                {
+                    try { SaveStateLocked(); }
+                    catch
+                    {
+                        if (hadSettings) _settings[serverId] = previous!;
+                        if (added) _pendingDeletes.Remove(routeId);
+                        throw;
+                    }
+                }
             }
             _lastApplied.TryRemove(serverId, out _);
+            if (!global.Configured) return !IsDeletePending(routeId);
+            return await TryCompleteDeleteAsync(routeId, global, ct);
+        }
+        finally { _mutationGate.Release(); }
+    }
+
+    private bool IsDeletePending(string routeId)
+    {
+        lock (_stateGate) return _pendingDeletes.Contains(routeId);
+    }
+
+    private void ValidatePendingConnectionChange(GlobalSnapshot current, GlobalSnapshot candidate)
+    {
+        lock (_stateGate)
+        {
+            // Keep the original URL until all its queued removals have been acknowledged.
+            // A replacement token for that same URL is allowed to recover from auth errors.
+            if (_pendingDeletes.Count != 0 &&
+                (!string.Equals(current.Url, candidate.Url, StringComparison.Ordinal) || !candidate.Configured))
+                throw new InvalidOperationException("Public relay has pending route removals. Restore its connection and let cleanup finish before changing the URL or disabling the connection.");
+        }
+    }
+
+    private async Task<bool> TryCompleteDeleteAsync(string routeId, GlobalSnapshot global, CancellationToken ct)
+    {
+        if (!global.Configured) return false;
+        try
+        {
+            // Relay DELETE is idempotent and returns 204 even if the route was already absent.
+            using var response = await SendAsync(HttpMethod.Delete, $"/api/routes/{Uri.EscapeDataString(routeId)}", null, global, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Public relay returned HTTP {Status} while removing {RouteId}; cleanup remains queued", (int)response.StatusCode, routeId);
+                return false;
+            }
+            lock (_stateGate)
+            {
+                if (_pendingDeletes.Remove(routeId))
+                {
+                    try { SaveStateLocked(); }
+                    catch { _pendingDeletes.Add(routeId); throw; }
+                }
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not remove public relay route {RouteId}; cleanup remains queued", routeId);
+            return false;
+        }
+    }
+
+    public async Task RetryPendingDeletesAsync(CancellationToken ct = default)
+    {
+        if (!await _mutationGate.WaitAsync(0, ct)) return;
+        try
+        {
             var global = SnapshotGlobal();
             if (!global.Configured) return;
-            try { using var _ = await SendAsync(HttpMethod.Delete, $"/api/routes/{Uri.EscapeDataString(RelayRouteId(serverId))}", null, global, ct); }
-            catch (Exception ex) { _logger.LogWarning(ex, "Could not remove public relay route for {ServerId}", serverId); }
+            string[] pending;
+            lock (_stateGate) pending = _pendingDeletes.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (pending.Length == 0) { _retryCursor = 0; return; }
+            // Bound the network work per monitoring cycle and rotate past failing routes.
+            var start = _retryCursor % pending.Length;
+            var count = Math.Min(4, pending.Length);
+            _retryCursor = (start + count) % pending.Length;
+            for (var i = 0; i < count; i++)
+                await TryCompleteDeleteAsync(pending[(start + i) % pending.Length], global, ct);
         }
         finally { _mutationGate.Release(); }
     }
 
     public async Task EnsureForServerAsync(ServerDef def, bool running, CancellationToken ct = default)
     {
+        await _mutationGate.WaitAsync(ct);
+        try { await EnsureForServerCoreAsync(def, running, ct); }
+        finally { _mutationGate.Release(); }
+    }
+
+    private async Task EnsureForServerCoreAsync(ServerDef def, bool running, CancellationToken ct)
+    {
         var settings = SettingsFor(def.Id);
         var global = SnapshotGlobal();
+        var routeId = RelayRouteId(def.Id);
+        if (IsDeletePending(routeId))
+        {
+            // Do not let a previous deletion remove a new route for a reused server ID.
+            if (!settings.Enabled || !running) return;
+            if (!await TryCompleteDeleteAsync(routeId, global, ct))
+                throw new InvalidOperationException("A previous public relay route removal is still pending.");
+        }
         if (!settings.Enabled || !running)
         {
             const string desired = "off";
@@ -429,10 +540,10 @@ public sealed class PublicRelayManager
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? body, GlobalSnapshot global, CancellationToken ct)
     {
         if (!global.Configured) throw new InvalidOperationException("Public relay is not configured.");
-        var request = new HttpRequestMessage(method, global.Url + path);
+        using var request = new HttpRequestMessage(method, global.Url + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", global.ApiToken);
         if (body is not null) request.Content = JsonContent.Create(body, options: JsonOptions);
-        return await Http.SendAsync(request, ct);
+        return await _http.SendAsync(request, ct);
     }
 
     private static async Task<string> ResponseErrorAsync(HttpResponseMessage response, CancellationToken ct)
@@ -460,7 +571,7 @@ public sealed class PublicRelayManager
             var stored = state.Global with { ApiToken = _protector.Protect(plaintext) };
             SecretFilePermissions.WriteAllTextAtomic(
                 _statePath,
-                JsonSerializer.Serialize(new StateDocument { Global = stored, Servers = state.Servers }, JsonOptions));
+                JsonSerializer.Serialize(new StateDocument { Global = stored, Servers = state.Servers, PendingDeletes = state.PendingDeletes }, JsonOptions));
             _logger.LogInformation("Migrated public relay API token to encrypted storage in {Path}", _statePath);
             return state;
         }
@@ -475,7 +586,7 @@ public sealed class PublicRelayManager
     {
         var storedToken = string.IsNullOrEmpty(_apiToken) ? "" : _protector.Protect(_apiToken);
         var global = new StoredGlobalSettings(_baseUrl, storedToken, _configuredTarget, _publicAddress);
-        var json = JsonSerializer.Serialize(new StateDocument { Global = global, Servers = _settings }, JsonOptions);
+        var json = JsonSerializer.Serialize(new StateDocument { Global = global, Servers = _settings, PendingDeletes = _pendingDeletes.ToArray() }, JsonOptions);
         SecretFilePermissions.WriteAllTextAtomic(_statePath, json);
     }
 
