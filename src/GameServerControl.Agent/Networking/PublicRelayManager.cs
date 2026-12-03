@@ -210,6 +210,9 @@ public sealed class PublicRelayManager
             error = "Public relay is not configured on this Agent.";
         }
 
+        if (IsDeletePending(RelayRouteId(serverId)))
+            error = (error is null ? "" : error + " ") + "Public relay route removal is pending retry.";
+
         return new PublicRelayServerStatus(
             global.Configured,
             settings.Enabled,
@@ -355,8 +358,17 @@ public sealed class PublicRelayManager
             var start = _retryCursor % pending.Length;
             var count = Math.Min(4, pending.Length);
             _retryCursor = (start + count) % pending.Length;
-            for (var i = 0; i < count; i++)
-                await TryCompleteDeleteAsync(pending[(start + i) % pending.Length], global, ct);
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            budget.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                for (var i = 0; i < count; i++)
+                    await TryCompleteDeleteAsync(pending[(start + i) % pending.Length], global, budget.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested)
+            {
+                // A degraded Relay must not stall the status monitor for every queued route.
+            }
         }
         finally { _mutationGate.Release(); }
     }
