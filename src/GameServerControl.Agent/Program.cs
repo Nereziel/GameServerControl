@@ -852,7 +852,11 @@ api.MapDelete("/servers/{id}/backups/{name}", async (string id, string name, Bac
 api.MapGet("/servers/{id}/schedule", async (string id, ServerRegistry reg, MaintenanceScheduler sched, CancellationToken ct) =>
 {
     if (reg.Get(id) is null) return Results.NotFound();
-    return Results.Ok(await sched.ReadAsync(id, ct));
+    try { return Results.Ok(await sched.ReadAsync(id, ct)); }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status502BadGateway);
+    }
 });
 api.MapPost("/servers/{id}/schedule", async (string id, MaintenanceSchedule schedule, ServerRegistry reg, MaintenanceScheduler sched, CancellationToken ct) =>
 {
@@ -862,7 +866,11 @@ api.MapPost("/servers/{id}/schedule", async (string id, MaintenanceSchedule sche
         await sched.ApplyAsync(id, schedule, ct);
         return Results.Ok(new { applied = true });
     }
-    catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or PlatformNotSupportedException)
+    catch (InvalidOperationException ex)
+    {
+        return Results.Json(new { applied = false, error = ex.Message }, statusCode: StatusCodes.Status502BadGateway);
+    }
+    catch (Exception ex) when (ex is ArgumentException or PlatformNotSupportedException)
     {
         return Results.BadRequest(new { applied = false, error = ex.Message });
     }
@@ -875,7 +883,11 @@ api.MapDelete("/servers/{id}/schedule", async (string id, ServerRegistry reg, Ma
         await sched.ApplyAsync(id, null, ct);
         return Results.NoContent();
     }
-    catch (Exception ex) when (ex is InvalidOperationException or PlatformNotSupportedException)
+    catch (InvalidOperationException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status502BadGateway);
+    }
+    catch (PlatformNotSupportedException ex)
     {
         return Results.BadRequest(new { error = ex.Message });
     }

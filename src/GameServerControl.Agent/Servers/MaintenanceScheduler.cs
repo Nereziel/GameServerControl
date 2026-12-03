@@ -71,11 +71,11 @@ public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
         var previous = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var task in taskNames)
         {
-            var (found, xml) = await RunSchtasksAsync(["/query", "/tn", task, "/xml"], ct);
-            if (found)
+            var xml = await WindowsTaskQuery.ReadXmlAsync(task, ct);
+            if (xml is not null)
             {
-                // Reject invalid snapshots before performing any destructive action.
-                _ = XDocument.Parse(xml);
+                // Reject unreadable or malformed snapshots before any destructive action.
+                ValidateTaskXml(task, xml);
                 previous[task] = xml;
             }
         }
@@ -144,11 +144,11 @@ public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
         {
             if (!previous.TryGetValue(task, out var xml))
             {
-                var (exists, _) = await RunSchtasksAsync(["/query", "/tn", task], CancellationToken.None);
-                if (exists)
+                try { await RemoveTaskAsync(task, CancellationToken.None); }
+                catch (Exception ex)
                 {
-                    var (deleted, _) = await RunSchtasksAsync(["/delete", "/f", "/tn", task], CancellationToken.None);
-                    if (!deleted) errors.Add(task);
+                    _logger.LogWarning(ex, "Could not roll back newly created scheduled task {Task}", task);
+                    errors.Add(task);
                 }
                 continue;
             }
@@ -191,15 +191,23 @@ public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
 
     private async Task RemoveTaskAsync(string taskName, CancellationToken ct)
     {
-        var (ok, output) = await RunSchtasksAsync(["/delete", "/f", "/tn", taskName], ct);
-        if (!ok && !output.Contains("cannot find", StringComparison.OrdinalIgnoreCase) &&
-            !output.Contains("does not exist", StringComparison.OrdinalIgnoreCase) &&
-            !output.Contains("system cannot find", StringComparison.OrdinalIgnoreCase))
+        if (await WindowsTaskQuery.ReadXmlAsync(taskName, ct) is null) return;
+        var (ok, _) = await RunSchtasksAsync(["/delete", "/f", "/tn", taskName], ct);
+        if (!ok && await WindowsTaskQuery.ReadXmlAsync(taskName, ct) is not null)
+            throw new InvalidOperationException($"Could not remove scheduled task {taskName}. Check Task Scheduler permissions and service health.");
+        // Only a successful DELETE or an authoritative not-found result means removed.
+    }
+
+    private static void ValidateTaskXml(string taskName, string xml)
+    {
+        try
         {
-            // /query does not mutate and distinguishes missing tasks from genuine
-            // permission/service errors (independent of localized error text).
-            var (exists, _) = await RunSchtasksAsync(["/query", "/tn", taskName], ct);
-            if (exists) throw new InvalidOperationException($"Could not remove scheduled task {taskName}: {output}");
+            if (XDocument.Parse(xml).Root?.Name.LocalName != "Task")
+                throw new InvalidOperationException($"Invalid XML definition for scheduled task {taskName}.");
+        }
+        catch (System.Xml.XmlException ex)
+        {
+            throw new InvalidOperationException($"Invalid XML definition for scheduled task {taskName}.", ex);
         }
     }
 
@@ -226,8 +234,13 @@ public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
 
     private async Task<(DateTime? Start, DayOfWeek? Day)> ReadTaskScheduleAsync(string taskName, CancellationToken ct)
     {
-        var (ok, output) = await RunSchtasksAsync(["/query", "/tn", taskName, "/xml"], ct);
-        return ok ? ParseTaskXml(output) : (null, null);
+        var xml = await WindowsTaskQuery.ReadXmlAsync(taskName, ct);
+        if (xml is null) return (null, null);
+        ValidateTaskXml(taskName, xml);
+        var parsed = ParseTaskXml(xml);
+        if (parsed.Start is null)
+            throw new InvalidOperationException($"Scheduled task {taskName} has no supported start boundary.");
+        return parsed;
     }
 
     // Task Scheduler XML is language-independent; LIST /v text is not.
@@ -271,6 +284,7 @@ public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
+                ct.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("Windows Task Scheduler timed out.");
             }
             return (process.ExitCode == 0, (await stdout) + (await stderr));
