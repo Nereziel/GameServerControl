@@ -133,7 +133,10 @@ public sealed class BackupService
     public Task<ActionResult> CreateAsync(string id, CancellationToken ct = default)
         => CreateAsync(id, null, ct);
 
-    public async Task<ActionResult> CreateAsync(string id, string? label, CancellationToken ct = default)
+    public Task<ActionResult> CreateAsync(string id, string? label, CancellationToken ct = default)
+        => _lifecycleGate.RunExclusiveAsync(id, () => CreateCoreAsync(id, label, ct), ct);
+
+    private async Task<ActionResult> CreateCoreAsync(string id, string? label, CancellationToken ct)
     {
         var corr = Guid.NewGuid().ToString("n");
         var def = _registry.Get(id);
@@ -210,7 +213,7 @@ public sealed class BackupService
         var def = _registry.Get(id);
         if (def is null) return new ActionResult(false, "Unknown server", corr);
         if (def.HostingMode != HostingMode.BareMetal)
-            return await CreateAsync(id, "Pre-update backup", ct);
+            return await CreateCoreAsync(id, "Pre-update backup", ct);
 
         ArchiveCreateResult created;
         try
@@ -268,7 +271,11 @@ public sealed class BackupService
         }
     }
 
-    public async Task<bool> DeleteAsync(string id, string backupName, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string id, string backupName, CancellationToken ct = default)
+        => _lifecycleGate.RunExclusiveAsync(id, () => DeleteCoreAsync(id, backupName, ct),
+            () => throw new ServerLifecycleBusyException(), ct);
+
+    private async Task<bool> DeleteCoreAsync(string id, string backupName, CancellationToken ct)
     {
         var def = _registry.Get(id);
         if (def is null) return false;

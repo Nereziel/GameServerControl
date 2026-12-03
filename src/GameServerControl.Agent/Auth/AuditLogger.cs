@@ -20,6 +20,7 @@ public sealed class AuditLogger
     private readonly ILogger<AuditLogger> _logger;
     private readonly HashSet<string> _trustedGatewayTokenIds;
     private readonly int _retentionDays;
+    private DateTime _lastPruneUtcDate;
 
     public AuditLogger(IConfiguration cfg, IHostEnvironment env, ILogger<AuditLogger> logger)
     {
@@ -38,6 +39,7 @@ public sealed class AuditLogger
             ? Math.Clamp(configuredDays, 1, 3650)
             : 90;
         PruneOldLogs();
+        _lastPruneUtcDate = DateTime.UtcNow.Date;
     }
 
     public void Record(HttpContext ctx, int statusCode)
@@ -73,7 +75,16 @@ public sealed class AuditLogger
             };
             var line = JsonSerializer.Serialize(entry);
             var path = Path.Combine(_logDir, $"audit-{DateTime.UtcNow:yyyy-MM-dd}.jsonl");
-            lock (_writeLock) File.AppendAllText(path, line + Environment.NewLine);
+            lock (_writeLock)
+            {
+                var today = DateTime.UtcNow.Date;
+                if (today != _lastPruneUtcDate)
+                {
+                    PruneOldLogs();
+                    _lastPruneUtcDate = today;
+                }
+                File.AppendAllText(path, line + Environment.NewLine);
+            }
         }
         catch (Exception ex)
         {

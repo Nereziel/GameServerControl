@@ -9,7 +9,7 @@ namespace GameServerControl.Agent.Servers;
 /// update and backup using the Agent's dedicated scheduled-maintenance command.
 /// No bearer token is ever embedded in the task definition or process arguments.
 /// </summary>
-public sealed class MaintenanceScheduler
+public sealed class MaintenanceScheduler : IServerMaintenanceCleanup
 {
     private readonly LocalProcessService _local;
     private readonly IConfiguration _cfg;
@@ -38,6 +38,14 @@ public sealed class MaintenanceScheduler
     }
 
     public string TaskName(string serverId, string kind) => $"GSC-{serverId}-{kind}";
+
+    public Task RemoveForDeletedServerAsync(string serverId, CancellationToken ct)
+    {
+        // IDs outside the scheduler's supported format cannot have been scheduled by this Agent.
+        if (!_local.HasScheduledTaskSupport || !System.Text.RegularExpressions.Regex.IsMatch(serverId, "^[a-z][a-z0-9-]{0,39}$"))
+            return Task.CompletedTask;
+        return ApplyAsync(serverId, null, ct);
+    }
 
     public async Task ApplyAsync(string serverId, MaintenanceSchedule? schedule, CancellationToken ct = default)
     {

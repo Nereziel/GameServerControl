@@ -84,9 +84,19 @@ requireCheck(manager.includes('schtasks.exe') && manager.includes('/disable') &&
 requireCheck(manager.includes('1690800') && manager.includes('FactoryGame') && manager.includes('CreateSymbolicLink'), 'Satisfactory must preserve its existing SystemProfile data through an idempotent directory link.');
 requireCheck(manager.includes('SetAutostartAsync') && manager.includes('GetAutostartAsync'), 'Runner manager must own Windows BareMetal autostart state.');
 requireCheck(manager.includes('DeprovisionAsync') && manager.includes('"delete", identity.ServiceName') && manager.includes('"/remove:g"'), 'Deleting a server must stop/delete its Runner and remove that service SID from game/save ACLs.');
-requireCheck(/MapDelete\("\/servers\/\{id\}"[\s\S]{0,900}?runners\.DeprovisionAsync\(def, ct\)[\s\S]{0,500}?store\.Delete\(id\)/m.test(program), 'Server deletion must deprovision the Runner before deleting the server definition.');
+// Scope the ordering checks to this endpoint rather than a fixed character distance.
+const deleteStart = program.indexOf('api.MapDelete("/servers/{id}"');
+const deleteEnd = program.indexOf('\napi.Map', deleteStart + 1);
+const deleteEndpoint = deleteStart >= 0 && deleteEnd > deleteStart ? program.slice(deleteStart, deleteEnd) : '';
+const deprovisionAt = deleteEndpoint.indexOf('runners.DeprovisionAsync(def, ct)');
+const prepareAt = deleteEndpoint.indexOf('removal.PrepareAsync(id, ct)');
+const deleteAt = deleteEndpoint.indexOf('store.Delete(id)');
+const completeAt = deleteEndpoint.indexOf('runners.CompleteDeprovision(id)');
+requireCheck(deprovisionAt >= 0 && deleteAt > deprovisionAt, 'Server deletion must deprovision the Runner before deleting the server definition.');
+requireCheck(prepareAt >= 0 && deleteAt > prepareAt, 'Server deletion must remove scheduled maintenance before deleting the server definition.');
+requireCheck(deleteEndpoint.includes('ServerLifecycleGate') && deleteEndpoint.includes('lifecycle.RunExclusiveAsync'), 'Server removal must hold the lifecycle gate throughout cleanup.');
 requireCheck(manager.includes('_deprovisioning') && /EnsureProvisionedAsync[\s\S]{0,900}?_deprovisioning\.ContainsKey\(def\.Id\)/m.test(manager), 'Runner provisioning must stay blocked while server deletion is between cleanup and definition removal.');
-requireCheck(manager.includes('CompleteDeprovision') && /store\.Delete\(id\)[\s\S]{0,300}?runners\.CompleteDeprovision\(id\)/m.test(program), 'Server deletion must release its deprovision tombstone only after the definition is removed.');
+requireCheck(manager.includes('CompleteDeprovision') && deleteAt >= 0 && completeAt > deleteAt && /finally\s*\{\s*if\s*\(deprovisioned\)\s*runners\.CompleteDeprovision\(id\)/m.test(deleteEndpoint), 'Server deletion must release its deprovision tombstone in finally after attempting definition removal.');
 
 requireCheck(build.includes('GameServerControl.Runner'), 'Build workflow must build/publish the Windows Runner.');
 requireCheck(release.includes('GameServerControl.Runner'), 'Release workflow must publish the Windows Runner.');

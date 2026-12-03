@@ -1,5 +1,6 @@
 using System.Net;
 using GameServerControl.Agent.Servers;
+using GameServerControl.Shared;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -14,6 +15,9 @@ public sealed class ServerDeleteIntegrationTests
         using var client = factory.CreateClientWithToken(AgentTestFactory.AdminToken);
         var registry = factory.Services.GetRequiredService<ServerRegistry>();
         factory.FakeRunner.ServerExists = id => registry.Get(id) is not null;
+        var tracker = factory.Services.GetRequiredService<StatusTracker>();
+        tracker.Update("alpha", s => s with { ProcessState = ProcessState.Running });
+        Assert.NotEmpty(tracker.History("alpha"));
 
         using var response = await client.DeleteAsync("/api/servers/alpha");
 
@@ -23,6 +27,9 @@ public sealed class ServerDeleteIntegrationTests
         Assert.Null(registry.Get("alpha"));
         Assert.Equal(1, factory.FakeRunner.CompleteCalls);
         Assert.False(factory.FakeRunner.CompleteObservedServerPresent);
+        Assert.Equal(new[] { "alpha" }, factory.FakeMaintenance.Removed);
+        Assert.Empty(tracker.History("alpha"));
+        Assert.DoesNotContain(tracker.Snapshot(), s => s.Id == "alpha");
     }
 
     [Fact]

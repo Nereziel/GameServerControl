@@ -53,7 +53,7 @@ public static class ServerConfigFileEndpoints
             catch (ServerConfigFileConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException or DirectoryNotFoundException)
             { return Results.BadRequest(new { error = ex.Message }); }
-        }).RequireAuthorization("admin");
+        }).RequireAuthorization("admin").WithServerLifecycleGate();
 
         api.MapGet("/servers/{id}/files/history", async (string id, string path, ServerConfigFileService files, CancellationToken ct) =>
         {
@@ -72,7 +72,7 @@ public static class ServerConfigFileEndpoints
             catch (ServerConfigFileConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException or DirectoryNotFoundException)
             { return Results.BadRequest(new { error = ex.Message }); }
-        }).RequireAuthorization("admin");
+        }).RequireAuthorization("admin").WithServerLifecycleGate();
 
         return api;
     }

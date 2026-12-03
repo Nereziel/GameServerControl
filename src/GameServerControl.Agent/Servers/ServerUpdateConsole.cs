@@ -22,6 +22,8 @@ public sealed class ServerUpdateConsole
 
     private readonly ConcurrentDictionary<string, State> _states = new(StringComparer.OrdinalIgnoreCase);
 
+    public void Remove(string id) => _states.TryRemove(id, out _);
+
     public void Begin(string id, string reason)
     {
         var state = _states.GetOrAdd(id, _ => new State());

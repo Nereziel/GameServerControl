@@ -23,11 +23,12 @@ public sealed class ServerStore
     private readonly ServerRegistry _registry;
     private readonly ILogger<ServerStore> _logger;
     private readonly SecretProtector _protector;
-    private readonly object _lock = new();
+    private readonly object _lock;
 
     public ServerStore(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<ServerStore> logger)
     {
         _registry = registry;
+        _lock = registry.PersistenceGate;
         _logger = logger;
         var configured = cfg["Agent:ServersJsonPath"] ?? "servers.json";
         _path = Path.IsPathRooted(configured) ? configured : Path.Combine(env.ContentRootPath, configured);
@@ -49,7 +50,7 @@ public sealed class ServerStore
             ValidatePortConflicts(normalized, list, excludeId: null);
             list.Add(normalized);
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
         }
         return normalized;
     }
@@ -78,7 +79,7 @@ public sealed class ServerStore
             ValidatePortConflicts(normalized, list, id);
             list[idx] = normalized;
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
             return normalized;
         }
     }
@@ -98,7 +99,7 @@ public sealed class ServerStore
             var updated = list[idx] with { BackupRetention = retention };
             list[idx] = updated;
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
             return updated;
         }
     }
@@ -119,7 +120,7 @@ public sealed class ServerStore
             var updated = def with { AutoUpdateOnStart = onStart, AutoUpdateOnRestart = onRestart };
             list[index] = updated;
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
             return updated;
         }
     }
@@ -138,7 +139,7 @@ public sealed class ServerStore
             var updated = current with { DiscordWebhookUrl = url, DiscordAlertsOnly = alertsOnly ?? current.DiscordAlertsOnly };
             list[index] = updated;
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
             return updated;
         }
     }
@@ -183,7 +184,7 @@ public sealed class ServerStore
             if (removedDef is null) return false;
             list.Remove(removedDef);
             SaveAll(list);
-            _registry.Reload();
+            if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
         }
 
         if (!WindowsFirewall.RemoveProgramRules(id, out var firewallError))
