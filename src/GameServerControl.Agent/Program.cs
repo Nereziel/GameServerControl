@@ -95,7 +95,9 @@ builder.Services.AddSingleton<ManagedHostStore>();
 builder.Services.AddSingleton<ManagedHostGateway>();
 builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<ServerStatusPoller>();
-builder.Services.AddSingleton<PublicRelayManager>();
+builder.Services.AddSingleton<PublicRelayManager>(sp => new PublicRelayManager(
+    sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<IHostEnvironment>(),
+    sp.GetRequiredService<ServerRegistry>(), sp.GetRequiredService<ILogger<PublicRelayManager>>()));
 builder.Services.AddSingleton<StatusTracker>();
 builder.Services.AddSingleton<ServerUpdateConsole>();
 builder.Services.AddSingleton<ServerDiagnostics>(sp =>
@@ -482,6 +484,7 @@ api.MapPut("/servers/{id}", async (string id, ServerDef def, ServerStore store, 
     {
         try { return Task.FromResult<IResult>(Results.Ok(store.Update(id, def, preserveNotifications: true))); }
         catch (ArgumentException ex) { return Task.FromResult<IResult>(Results.BadRequest(new { error = ex.Message })); }
+        catch (InvalidOperationException ex) { return Task.FromResult<IResult>(Results.Conflict(new { error = ex.Message })); }
         catch (KeyNotFoundException) { return Task.FromResult<IResult>(Results.NotFound()); }
     }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct));
 api.MapDelete("/servers/{id}", async (
@@ -508,8 +511,8 @@ api.MapDelete("/servers/{id}", async (
                     statusCode: StatusCodes.Status502BadGateway);
             }
             if (!store.Delete(id)) return Results.NotFound();
-            await removal.CompleteAsync(id);
-            return Results.NoContent();
+            return await removal.CompleteAsync(id) ? Results.NoContent() :
+                Results.Accepted(value: new { code = "relay_cleanup_pending", message = "Server removed; public relay cleanup is queued for retry." });
         }
         finally { if (deprovisioned) runners.CompleteDeprovision(id); }
     }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct)).RequireAuthorization("admin");
@@ -548,8 +551,8 @@ api.MapPut("/servers/{id}/relay", async (string id, PublicRelayServerSettings se
 api.MapDelete("/servers/{id}/relay", async (string id, ServerRegistry reg, PublicRelayManager relay, CancellationToken ct) =>
 {
     if (reg.Get(id) is null) return Results.NotFound();
-    await relay.RemoveServerAsync(id, ct);
-    return Results.NoContent();
+    return await relay.RemoveServerAsync(id, ct) ? Results.NoContent() :
+        Results.Accepted(value: new { code = "relay_cleanup_pending", message = "Public relay cleanup is queued for retry." });
 }).WithServerLifecycleGate();
 
 api.MapGet("/servers/{id}/config", async (
@@ -964,6 +967,9 @@ _ = Task.Run(async () =>
             // cancellation does not detach tasks that might later modify state.
             await poller.PollAsync(ids,
                 (id, token) => orch.RefreshStatusForMonitoringAsync(id, token), stopping);
+
+            if (syncRelay)
+                await relay.RetryPendingDeletesAsync(stopping);
 
             bool? relayReachable = null;
             if (syncRelay && servers.Any(s => relay.SettingsFor(s.Id).Enabled))

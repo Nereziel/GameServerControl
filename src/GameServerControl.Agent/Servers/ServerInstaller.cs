@@ -125,39 +125,49 @@ public sealed class ServerInstaller
         PruneCompletedJobs(force: true);
         var req = NormalizeForHost(request);
         ValidateSteamRequest(req);
-        var jobId = Guid.NewGuid().ToString("N")[..12];
-        var now = DateTimeOffset.UtcNow;
-        var initial = new InstallProgress(
-            jobId, "queued", "Queued for background installation.", 0, false, false,
-            Array.Empty<string>(), now, now, req.ServerDef.Name, GameKey(req.SteamAppId), req.InstallPath);
-        var state = new JobState(initial);
-        state.Lines.Add("Queued for background installation.");
-        _jobs[jobId] = state;
-        PersistJournal();
-        _ = Task.Run(() => RunAsync(jobId, req, state.Cancellation.Token));
-        return jobId;
+        var reservation = _store.ReserveInstallation(req.ServerDef, req.InstallPath);
+        try
+        {
+            var jobId = Guid.NewGuid().ToString("N")[..12];
+            var now = DateTimeOffset.UtcNow;
+            var initial = new InstallProgress(
+                jobId, "queued", "Queued for background installation.", 0, false, false,
+                Array.Empty<string>(), now, now, req.ServerDef.Name, GameKey(req.SteamAppId), req.InstallPath);
+            var state = new JobState(initial);
+            state.Lines.Add("Queued for background installation.");
+            _jobs[jobId] = state;
+            PersistJournal();
+            _ = Task.Run(() => RunAsync(jobId, req, reservation, state.Cancellation.Token));
+            return jobId;
+        }
+        catch { reservation.Dispose(); throw; }
     }
 
     public string StartMinecraftJob(MinecraftInstallRequest request)
     {
         var invalid = MinecraftServerPackages.Validate(request);
         if (invalid is not null) throw new ArgumentException(invalid);
-        ValidateMinecraftRegistration(request);
+        var provisional = ValidateMinecraftRegistration(request);
         PruneCompletedJobs(force: true);
-        var jobId = Guid.NewGuid().ToString("N")[..12];
-        var now = DateTimeOffset.UtcNow;
-        var snapshot = new InstallProgress(jobId, "queued", "Queued for Minecraft installation.",
-            0, false, false, Array.Empty<string>(), now, now,
-            request.Name, request.ProfileKey, request.InstallPath);
-        var state = new JobState(snapshot);
-        state.Lines.Add("Queued for Minecraft installation.");
-        _jobs[jobId] = state;
-        PersistJournal();
-        _ = Task.Run(() => RunMinecraftAsync(jobId, request, state.Cancellation.Token));
-        return jobId;
+        var reservation = _store.ReserveInstallation(provisional, request.InstallPath);
+        try
+        {
+            var jobId = Guid.NewGuid().ToString("N")[..12];
+            var now = DateTimeOffset.UtcNow;
+            var snapshot = new InstallProgress(jobId, "queued", "Queued for Minecraft installation.",
+                0, false, false, Array.Empty<string>(), now, now,
+                request.Name, request.ProfileKey, request.InstallPath);
+            var state = new JobState(snapshot);
+            state.Lines.Add("Queued for Minecraft installation.");
+            _jobs[jobId] = state;
+            PersistJournal();
+            _ = Task.Run(() => RunMinecraftAsync(jobId, request, reservation, state.Cancellation.Token));
+            return jobId;
+        }
+        catch { reservation.Dispose(); throw; }
     }
 
-    private async Task RunMinecraftAsync(string jobId, MinecraftInstallRequest request, CancellationToken ct)
+    private async Task RunMinecraftAsync(string jobId, MinecraftInstallRequest request, ServerStore.InstallationReservation reservation, CancellationToken ct)
     {
         var gateHeld = false;
         try
@@ -166,13 +176,13 @@ public sealed class ServerInstaller
             gateHeld = true;
             var invalid = MinecraftServerPackages.Validate(request);
             if (invalid is not null) throw new ArgumentException(invalid);
-            ValidateMinecraftRegistration(request);
+            ValidateMinecraftRegistration(request, reservation);
             await PublishAsync(jobId, "download", "Preparing Minecraft server files…", 5, false, false);
             var result = await _minecraft.InstallAsync(request,
                 message => _ = PublishAsync(jobId, "download", message, 40, false, false), ct);
             await PublishAsync(jobId, "register", "Registering Minecraft server…", 96, false, false);
             ct.ThrowIfCancellationRequested();
-            try { _store.Add(result.Definition); }
+            try { reservation.Register(result.Definition); }
             catch (Exception ex)
             {
                 await PublishAsync(jobId, "failed",
@@ -198,21 +208,22 @@ public sealed class ServerInstaller
         }
         finally
         {
+            reservation.Dispose();
             if (gateHeld) _installGate.Release();
         }
     }
 
-    private void ValidateSteamRequest(InstallServerRequest req)
+    private void ValidateSteamRequest(InstallServerRequest req, ServerStore.InstallationReservation? reservation = null)
     {
         if (!string.Equals(req.SteamAppId, req.ServerDef.SteamAppId, StringComparison.Ordinal))
             throw new ArgumentException("Steam App ID does not match the server definition.");
-        _store.ValidateNewInstallation(req.ServerDef, req.InstallPath);
+        _store.ValidateNewInstallation(req.ServerDef, req.InstallPath, reservation);
         if (!Path.IsPathFullyQualified(req.ServerDef.GuestExePath) ||
             !PathContainment.IsWithinRoot(req.InstallPath, req.ServerDef.GuestExePath))
             throw new ArgumentException("Server executable must be inside the installation folder.");
     }
 
-    private void ValidateMinecraftRegistration(MinecraftInstallRequest req)
+    private ServerDef ValidateMinecraftRegistration(MinecraftInstallRequest req, ServerStore.InstallationReservation? reservation = null)
     {
         var profile = GameProfiles.FindByKey(req.ProfileKey)!;
         var root = Path.GetFullPath(req.InstallPath);
@@ -222,7 +233,8 @@ public sealed class ServerInstaller
             HostingMode: HostingMode.BareMetal,
             NetworkPorts: [new NetworkPort("Game", profile.Key == "minecraft-bedrock" ? NetworkProtocol.Udp : NetworkProtocol.Tcp, port)],
             GameProfileKey: profile.Key);
-        _store.ValidateNewInstallation(provisional, root);
+        _store.ValidateNewInstallation(provisional, root, reservation);
+        return provisional;
     }
 
     private static InstallServerRequest NormalizeForHost(InstallServerRequest req)
@@ -296,7 +308,7 @@ public sealed class ServerInstaller
     private static bool LooksLikeWindowsPath(string path) =>
         path.Length >= 3 && char.IsLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
 
-    private async Task RunAsync(string jobId, InstallServerRequest req, CancellationToken ct)
+    private async Task RunAsync(string jobId, InstallServerRequest req, ServerStore.InstallationReservation reservation, CancellationToken ct)
     {
         var gateHeld = false;
         try
@@ -312,7 +324,7 @@ public sealed class ServerInstaller
             await PublishAsync(jobId, "queued", "Waiting for the install worker…", 0, false, false);
             await _installGate.WaitAsync(ct);
             gateHeld = true;
-            ValidateSteamRequest(req);
+            ValidateSteamRequest(req, reservation);
 
             await PublishAsync(jobId, "steamcmd", "Resolving SteamCMD…", 1, false, false);
             var (steamOk, exitCode) = await _steamCmd.RunAppUpdateAsync(
@@ -362,7 +374,8 @@ public sealed class ServerInstaller
             EnsureUnixExecutable(expectedExe);
 
             await PublishAsync(jobId, "register", "Registering server with GameServerControl…", 99, false, false);
-            try { _store.Add(req.ServerDef); }
+            ct.ThrowIfCancellationRequested();
+            try { reservation.Register(req.ServerDef); }
             catch (Exception ex)
             {
                 await PublishAsync(jobId, "failed",
@@ -391,6 +404,7 @@ public sealed class ServerInstaller
         }
         finally
         {
+            reservation.Dispose();
             if (gateHeld) _installGate.Release();
         }
     }
@@ -507,6 +521,8 @@ public sealed class ServerInstaller
         bool journalCheckpoint;
         lock (state.Gate)
         {
+            // Late download/SteamCMD callbacks must never reopen a terminal job.
+            if (state.Snapshot.Finished) return;
             if (addToLog && !string.IsNullOrWhiteSpace(line))
             {
                 if (state.Lines.Count == 0 || !string.Equals(state.Lines[^1], line, StringComparison.Ordinal)) state.Lines.Add(line);

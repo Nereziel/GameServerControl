@@ -24,6 +24,7 @@ public sealed class ServerStore
     private readonly ILogger<ServerStore> _logger;
     private readonly SecretProtector _protector;
     private readonly object _lock;
+    private readonly Dictionary<string, InstallationReservation> _installations = new(StringComparer.OrdinalIgnoreCase);
 
     public ServerStore(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<ServerStore> logger)
     {
@@ -38,7 +39,9 @@ public sealed class ServerStore
         catch (Exception ex) { _logger.LogWarning(ex, "Could not restrict server state permissions for {Path}", _path); }
     }
 
-    public ServerDef Add(ServerDef def)
+    public ServerDef Add(ServerDef def) => AddCore(def, null);
+
+    private ServerDef AddCore(ServerDef def, InstallationReservation? reservation)
     {
         var normalized = Normalize(def);
         Validate(normalized);
@@ -47,6 +50,7 @@ public sealed class ServerStore
             var list = LoadAll();
             if (list.Any(s => string.Equals(s.Id, normalized.Id, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidOperationException($"Server with id '{normalized.Id}' already exists.");
+            ValidateReservationConflict(normalized, reservation);
             ValidatePortConflicts(normalized, list, excludeId: null);
             list.Add(normalized);
             SaveAll(list);
@@ -68,7 +72,7 @@ public sealed class ServerStore
             var current = list[idx];
             var normalized = Normalize(def with
             {
-                Id = id,
+                Id = current.Id,
                 BackupRetention = current.BackupRetention,
                 AutoUpdateOnStart = current.AutoUpdateOnStart,
                 AutoUpdateOnRestart = current.AutoUpdateOnRestart,
@@ -76,6 +80,7 @@ public sealed class ServerStore
                 DiscordAlertsOnly = preserveNotifications ? current.DiscordAlertsOnly : def.DiscordAlertsOnly
             });
             Validate(preserveNotifications ? normalized with { DiscordWebhookUrl = null } : normalized);
+            ValidateReservationConflict(normalized, null);
             ValidatePortConflicts(normalized, list, id);
             list[idx] = normalized;
             SaveAll(list);
@@ -144,7 +149,77 @@ public sealed class ServerStore
         }
     }
 
-    public void ValidateNewInstallation(ServerDef def, string installPath)
+    /// <summary>A queued/running install owns its ID, directory and ports until it terminates.</summary>
+    public sealed class InstallationReservation : IDisposable
+    {
+        private readonly ServerStore _owner;
+        internal ServerDef Definition { get; }
+        internal InstallationReservation(ServerStore owner, ServerDef definition)
+        {
+            _owner = owner;
+            Definition = definition;
+        }
+
+        public ServerDef Register(ServerDef def) => _owner.AddCore(def, this);
+
+        public void Dispose()
+        {
+            lock (_owner._lock)
+            {
+                if (_owner._installations.TryGetValue(Definition.Id, out var current) && ReferenceEquals(current, this))
+                    _owner._installations.Remove(Definition.Id);
+            }
+        }
+    }
+
+    public InstallationReservation ReserveInstallation(ServerDef def, string installPath)
+    {
+        var normalized = Normalize(def);
+        lock (_lock)
+        {
+            ValidateNewInstallation(normalized, installPath);
+            var reservation = new InstallationReservation(this, normalized);
+            _installations.Add(normalized.Id, reservation);
+            return reservation;
+        }
+    }
+
+    private static bool SameFolder(string left, string right)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)), comparison);
+    }
+
+    private static bool FoldersOverlap(string left, string right) =>
+        SameFolder(left, right) || PathContainment.IsWithinRoot(left, right) || PathContainment.IsWithinRoot(right, left);
+
+    // All callers hold the same persistence gate as Add, Update and reload.
+    private void ValidateReservationConflict(ServerDef candidate, InstallationReservation? own)
+    {
+        if (own is not null &&
+            (!_installations.TryGetValue(own.Definition.Id, out var current) || !ReferenceEquals(current, own) ||
+             !string.Equals(candidate.Id, own.Definition.Id, StringComparison.OrdinalIgnoreCase) ||
+             candidate.HostingMode != HostingMode.BareMetal ||
+             !SameFolder(candidate.GuestWorkingDir, own.Definition.GuestWorkingDir)))
+            throw new InvalidOperationException("Installation reservation is missing or does not match the server definition.");
+
+        foreach (var pending in _installations.Values)
+        {
+            if (ReferenceEquals(pending, own)) continue;
+            var other = pending.Definition;
+            if (string.Equals(other.Id, candidate.Id, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("A queued or running installation already owns this server ID.");
+            if (candidate.HostingMode != HostingMode.BareMetal) continue;
+            if (!string.IsNullOrWhiteSpace(candidate.GuestWorkingDir) &&
+                FoldersOverlap(candidate.GuestWorkingDir, other.GuestWorkingDir))
+                throw new InvalidOperationException("The server folder overlaps a queued or running installation.");
+            try { ValidatePortConflicts(candidate, new[] { other }, null); }
+            catch (ArgumentException ex) { throw new InvalidOperationException("Installation has reserved these network ports: " + ex.Message, ex); }
+        }
+    }
+
+    public void ValidateNewInstallation(ServerDef def, string installPath, InstallationReservation? reservation = null)
     {
         var normalized = Normalize(def);
         Validate(normalized);
@@ -162,6 +237,7 @@ public sealed class ServerStore
             var list = LoadAll();
             if (list.Any(other => string.Equals(other.Id, normalized.Id, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidOperationException("A server with this ID is already registered.");
+            ValidateReservationConflict(normalized, reservation);
             ValidatePortConflicts(normalized, list, null);
             foreach (var other in list.Where(other => other.HostingMode == HostingMode.BareMetal))
             {
