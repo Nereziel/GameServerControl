@@ -377,15 +377,14 @@ public sealed class ServerDeletionService
         candidate = TrimEndingSeparator(Path.GetFullPath(candidate));
         parent = TrimEndingSeparator(Path.GetFullPath(parent));
         if (PathsEqual(candidate, parent)) return true;
-        return candidate.StartsWith(parent + Path.DirectorySeparatorChar, PathComparison)
-            || candidate.StartsWith(parent + Path.AltDirectorySeparatorChar, PathComparison);
+        return PathContainment.IsWithinRoot(parent, candidate);
     }
 
     private static bool PathsEqual(string a, string b)
         => string.Equals(TrimEndingSeparator(a), TrimEndingSeparator(b), PathComparison);
 
     private static string TrimEndingSeparator(string path)
-        => path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        => Path.TrimEndingDirectorySeparator(path);
 
     private static StringComparison PathComparison
         => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;

@@ -84,4 +84,27 @@ public sealed class PermanentDeletionRecoveryTests
         Assert.NotNull(store.Add(def with { DiscordWebhookUrl = null }));
         Assert.Null(store.PendingPermanentDeletion("alpha"));
     }
+    [Fact]
+    public async Task Permanent_deletion_never_accepts_the_volume_root()
+    {
+        using var factory = new AgentTestFactory();
+        using var client = factory.CreateClientWithToken(AgentTestFactory.AdminToken);
+        var registry = factory.Services.GetRequiredService<ServerRegistry>();
+        var store = factory.Services.GetRequiredService<ServerStore>();
+        var root = Path.GetPathRoot(factory.TempRoot)!;
+        var def = store.Update("alpha", registry.Get("alpha")! with
+        {
+            GuestWorkingDir = root, DiscordWebhookUrl = null
+        });
+        using var response = await client.PostAsJsonAsync("/api/servers/alpha/delete-completely",
+            new DeleteServerRequest(def.Name, false));
+        var body = await response.Content.ReadFromJsonAsync<DeleteServerResult>();
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.NotNull(body);
+        Assert.Equal("unsafe_path", body.Code);
+        Assert.Contains("drive/filesystem root", body.Message);
+        Assert.NotNull(registry.Get("alpha"));
+        Assert.Null(store.PendingPermanentDeletion("alpha"));
+    }
+
 }
