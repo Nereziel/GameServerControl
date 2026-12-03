@@ -482,6 +482,7 @@ api.MapPut("/servers/{id}", async (string id, ServerDef def, ServerStore store, 
     {
         try { return Task.FromResult<IResult>(Results.Ok(store.Update(id, def, preserveNotifications: true))); }
         catch (ArgumentException ex) { return Task.FromResult<IResult>(Results.BadRequest(new { error = ex.Message })); }
+        catch (InvalidOperationException ex) { return Task.FromResult<IResult>(Results.Conflict(new { error = ex.Message })); }
         catch (KeyNotFoundException) { return Task.FromResult<IResult>(Results.NotFound()); }
     }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct));
 api.MapDelete("/servers/{id}", async (
