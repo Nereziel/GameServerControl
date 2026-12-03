@@ -84,7 +84,10 @@ try {
         $auth -eq ('Bearer ' + $token)
 
     $response = if ($correct) {
-        "HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        # Mirror the real Agent's ActionResult contract, not merely an HTTP 200.
+        $body = '{"success":true,"message":"Backup completed","correlationId":"schedule-smoke"}'
+        $length = [Text.Encoding]::ASCII.GetByteCount($body)
+        "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $length`r`nConnection: close`r`n`r`n$body"
     } else {
         "HTTP/1.1 401 Unauthorized`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
     }
