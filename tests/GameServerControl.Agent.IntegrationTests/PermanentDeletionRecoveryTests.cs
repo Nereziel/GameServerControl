@@ -48,8 +48,9 @@ public sealed class PermanentDeletionRecoveryTests
 
             using var result = await client.PostAsJsonAsync("/api/servers/alpha/delete-completely",
                 new DeleteServerRequest(def.Name, true));
+            var responseText = await result.Content.ReadAsStringAsync();
+            Assert.True(result.StatusCode == HttpStatusCode.OK, $"HTTP {(int)result.StatusCode}: {responseText}");
             var body = await result.Content.ReadFromJsonAsync<DeleteServerResult>();
-            Assert.Equal(HttpStatusCode.OK, result.StatusCode);
             Assert.NotNull(body);
             Assert.True(body.Success, body.Message);
             Assert.Equal("deletion_recovered", body.Code);
