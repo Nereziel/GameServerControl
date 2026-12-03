@@ -29,7 +29,7 @@ public sealed class ServerLifecycleGate
     public Task<ActionResult> RunExclusiveAsync(
         string serverId, Func<Task<ActionResult>> operation, CancellationToken ct = default)
         => RunExclusiveAsync(serverId, operation, () => new ActionResult(false,
-            "Another lifecycle operation is already running for this server.",
+            "Another Start, Stop, Restart, Update, Restore, Backup or other lifecycle operation is already running for this server.",
             Guid.NewGuid().ToString("n")), ct);
 
     public async Task<T> RunExclusiveAsync<T>(
