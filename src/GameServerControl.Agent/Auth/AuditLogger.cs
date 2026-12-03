@@ -217,7 +217,12 @@ public sealed class AuditMiddleware
         var result = await service.DeleteCompletelyAsync(id, request, ctx.RequestAborted);
         ctx.Response.StatusCode = result.Success
             ? StatusCodes.Status200OK
-            : result.Code == "not_found" ? StatusCodes.Status404NotFound : StatusCodes.Status400BadRequest;
+            : result.Code switch
+            {
+                "not_found" => StatusCodes.Status404NotFound,
+                "busy" => StatusCodes.Status409Conflict,
+                _ => StatusCodes.Status400BadRequest
+            };
         await ctx.Response.WriteAsJsonAsync(result, ctx.RequestAborted);
     }
 }
