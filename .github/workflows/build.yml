@@ -87,8 +87,14 @@ jobs:
       - name: Build (Release)
         run: dotnet build -c Release --no-restore
 
-      # Release workflow is the only place that produces distributable packages.
-      # PR/main validation only needs compiled binaries.
+      # Test a disposable self-contained Agent payload without uploading release assets.
+      - name: Exercise self-contained win-x64 Agent
+        shell: pwsh
+        run: |
+          $version = (node scripts/version.mjs current | Out-String).Trim()
+          dotnet publish src/GameServerControl.Agent -c Release -r win-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
 
   linux-build:
     name: Linux agent + web UI + relay
@@ -225,5 +231,11 @@ jobs:
       - name: Build Relay (Release)
         run: dotnet build src/GameServerControl.Relay -c Release --no-restore
 
-      # Do not re-publish self-contained binaries or upload artifacts on each PR.
-      # Release workflow already performs packaging and artifact checks.
+      # Test a disposable self-contained Agent payload without uploading release assets.
+      - name: Exercise self-contained linux-x64 Agent
+        shell: pwsh
+        run: |
+          $version = (node scripts/version.mjs current | Out-String).Trim()
+          dotnet publish src/GameServerControl.Agent -c Release -r linux-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version

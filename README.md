@@ -43,6 +43,12 @@ The built-in web dashboard is served by the Agent itself. For remote/public acce
 - Release artifacts bundle .NET 10 LTS (Agent, Runner, Relay and Tray); no preinstalled .NET runtime or PowerShell 7 is required. The Agent embeds PowerShell 7.6 LTS. Windows installation continues to use Windows PowerShell 5.1.
 - Hosts must meet the [.NET 10 supported OS and native dependency requirements](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md); release binaries target x64. Older unsupported operating systems are not guaranteed to work.
 
+## Release validation
+
+The Release workflow validates the exact selected commit, including the full Windows/Linux runtime integration suite and a real Windows Task Scheduler callback. Each platform starts its self-contained Agent payload on an isolated loopback port, checks authenticated health/version, UI assets and access restrictions, then simulates replacing the payload using the installer state-copy function and verifies the preserved credentials.
+
+For a non-publishing release rehearsal, manually run **Release** from main with an unused stable SemVer tag and leave **validate_only** enabled (the default). It builds and tests the packages without creating a Git tag or GitHub Release. Publishing requires explicitly disabling that option or pushing a release tag. The isolated package rehearsal does not install a production system service or substitute for an on-host upgrade from the previous release.
+
 ## Windows install / update
 
 Open **PowerShell as Administrator**. Download `GameServerControl-Install-Windows.ps1` and `SHA256SUMS` from the **same versioned [GitHub Release](https://github.com/Nereziel/GameServerControl/releases/latest)**, then verify the downloaded installer's SHA-256 before execution. Do not pipe mutable `main` branch script text directly into `iex`.

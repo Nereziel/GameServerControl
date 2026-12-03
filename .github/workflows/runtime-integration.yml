@@ -6,9 +6,16 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Exact source commit to validate for a release
+        type: string
+        required: false
+        default: ''
 
 concurrency:
-  group: runtime-${{ github.event.pull_request.number || github.ref }}
+  group: runtime-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +32,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
