@@ -19,6 +19,8 @@ public sealed class ServerRegistry
     private readonly string _path;
     private readonly SecretProtector _protector;
     private readonly object _lock = new();
+    // ServerStore writes and manual reloads share this boundary, including legacy migration.
+    internal object PersistenceGate { get; } = new();
     private List<ServerDef> _servers = new();
 
     public ServerRegistry(IConfiguration cfg, IHostEnvironment env, ILogger<ServerRegistry> logger)
@@ -41,7 +43,15 @@ public sealed class ServerRegistry
         lock (_lock) return _servers.FirstOrDefault(s => s.Id == id);
     }
 
-    public void Reload()
+    public bool Reload()
+    {
+        lock (PersistenceGate)
+        {
+            return ReloadCore();
+        }
+    }
+
+    private bool ReloadCore()
     {
         try
         {
@@ -49,7 +59,7 @@ public sealed class ServerRegistry
             {
                 _logger.LogWarning("servers.json not found at {Path}", _path);
                 lock (_lock) _servers = new();
-                return;
+                return true;
             }
             SecretFilePermissions.RestrictExisting(_path);
             var raw = ReadStoredServers(_path);
@@ -65,11 +75,13 @@ public sealed class ServerRegistry
                 .Select(s => CuratedNetwork.Normalize(ServerSecretStorage.UnprotectFromStorage(s, _protector)))
                 .ToList();
             lock (_lock) _servers = loaded;
-            _logger.LogInformation("Loaded {Count} servers from {Path}", _servers.Count, _path);
+            _logger.LogInformation("Loaded {Count} servers from {Path}", loaded.Count, _path);
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load {Path}", _path);
+            return false;
         }
     }
 

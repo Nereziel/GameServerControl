@@ -20,6 +20,8 @@ public sealed class ServerAlertPolicy
     public const long LowDiskBytes = 5L * 1024 * 1024 * 1024;
     public const long DiskRecoveryBytes = 8L * 1024 * 1024 * 1024;
 
+    public void Remove(string serverId) => _states.TryRemove(serverId, out _);
+
     public bool ReportRelay(string serverId, bool enabledAndRunning, bool healthy)
     {
         var state = _states.GetOrAdd(serverId, _ => new State());

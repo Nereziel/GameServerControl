@@ -1,4 +1,7 @@
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using GameServerControl.Shared;
 using System.Text.RegularExpressions;
 using GameServerControl.Agent.Security;
 using Microsoft.Extensions.Configuration;
@@ -12,6 +15,21 @@ namespace GameServerControl.Agent.Servers;
 /// </summary>
 public static class ScheduledMaintenanceCommand
 {
+    // A successful HTTP exchange does not mean the requested game operation succeeded.
+    public static async Task<int> GetExitCodeAsync(HttpResponseMessage response)
+    {
+        if (!response.IsSuccessStatusCode) return 5;
+        try
+        {
+            var result = await response.Content.ReadFromJsonAsync<ActionResult>();
+            return result?.Success == true ? 0 : 5;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            return 5;
+        }
+    }
+
     public static async Task<int> RunAsync(string action, string serverId)
     {
         if (!OperatingSystem.IsWindows()) return 2;
@@ -42,7 +60,7 @@ public static class ScheduledMaintenanceCommand
             using var request = new HttpRequestMessage(HttpMethod.Post, requestUrl);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             using var response = await http.SendAsync(request);
-            return response.IsSuccessStatusCode ? 0 : 5;
+            return await GetExitCodeAsync(response);
         }
         catch (Exception ex)
         {

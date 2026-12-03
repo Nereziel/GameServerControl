@@ -113,6 +113,8 @@ builder.Services.AddSingleton<ServerOrchestrator>();
 builder.Services.AddSingleton<ServerDeletionService>();
 builder.Services.AddSingleton<BackupService>();
 builder.Services.AddSingleton<MaintenanceScheduler>();
+builder.Services.AddSingleton<IServerMaintenanceCleanup>(sp => sp.GetRequiredService<MaintenanceScheduler>());
+builder.Services.AddSingleton<ServerRemovalCleanup>();
 builder.Services.AddSingleton<SteamCmdManager>();
 builder.Services.AddSingleton<ServerInstaller>();
 builder.Services.AddSingleton<MinecraftServerPackages>();
@@ -343,14 +345,19 @@ api.MapGet("/discover", (GameServerControl.Agent.Discovery.ServerDiscoveryServic
 api.MapGet("/servers", (ServerRegistry reg) => Results.Ok(reg.All));
 api.MapPost("/servers/reload", (ServerRegistry reg) =>
 {
-    reg.Reload();
+    if (!reg.Reload())
+        return Results.Problem("Server definitions could not be reloaded. Check the Agent log.", statusCode: 500);
     return Results.Ok(new { reloaded = true, count = reg.All.Count });
 });
-api.MapPost("/servers", (ServerDef def, ServerStore store) =>
+api.MapPost("/servers", async (ServerDef def, ServerStore store, ServerLifecycleGate lifecycle, CancellationToken ct) =>
 {
-    try { return Results.Ok(store.Add(def)); }
-    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
-    catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+    if (string.IsNullOrWhiteSpace(def.Id)) return Results.BadRequest(new { error = "Server ID is required." });
+    return await lifecycle.RunExclusiveAsync<IResult>(def.Id, () =>
+    {
+        try { return Task.FromResult<IResult>(Results.Ok(store.Add(def))); }
+        catch (ArgumentException ex) { return Task.FromResult<IResult>(Results.BadRequest(new { error = ex.Message })); }
+        catch (InvalidOperationException ex) { return Task.FromResult<IResult>(Results.Conflict(new { error = ex.Message })); }
+    }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct);
 });
 
 api.MapPost("/servers/install", (InstallServerRequest req, ServerInstaller installer, ServerRegistry registry) =>
@@ -428,7 +435,7 @@ api.MapPost("/servers/{id}/minecraft/bedrock/addons", async (
     {
         return Results.BadRequest(new { error = "Unable to import Bedrock add-on: " + ex.Message });
     }
-});
+}).WithServerLifecycleGate();
 api.MapGet("/servers/install/jobs", (ServerInstaller installer) =>
     Results.Ok(installer.ListJobs())).RequireAuthorization("admin");
 api.MapPost("/servers/install/{jobId}/cancel", (string jobId, ServerInstaller installer) =>
@@ -479,7 +486,7 @@ api.MapPut("/servers/{id}", async (string id, ServerDef def, ServerStore store, 
     }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct));
 api.MapDelete("/servers/{id}", async (
     string id, ServerRegistry reg, ServerStore store, IWindowsRunnerServiceManager runners,
-    PublicRelayManager relay, ServerLifecycleGate lifecycle, CancellationToken ct) =>
+    ServerRemovalCleanup removal, ServerLifecycleGate lifecycle, CancellationToken ct) =>
     await lifecycle.RunExclusiveAsync<IResult>(id, async () =>
     {
         var def = reg.Get(id);
@@ -494,8 +501,14 @@ api.MapDelete("/servers/{id}", async (
                     return Results.Json(new { error = cleanup.Error }, statusCode: StatusCodes.Status502BadGateway);
                 deprovisioned = true;
             }
+            try { await removal.PrepareAsync(id, ct); }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException)
+            {
+                return Results.Json(new { error = "Could not remove scheduled maintenance: " + ex.Message },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
             if (!store.Delete(id)) return Results.NotFound();
-            await relay.RemoveServerAsync(id, CancellationToken.None);
+            await removal.CompleteAsync(id);
             return Results.NoContent();
         }
         finally { if (deprovisioned) runners.CompleteDeprovision(id); }
@@ -531,13 +544,13 @@ api.MapPut("/servers/{id}/relay", async (string id, PublicRelayServerSettings se
     }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
     catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
-});
+}).WithServerLifecycleGate();
 api.MapDelete("/servers/{id}/relay", async (string id, ServerRegistry reg, PublicRelayManager relay, CancellationToken ct) =>
 {
     if (reg.Get(id) is null) return Results.NotFound();
     await relay.RemoveServerAsync(id, ct);
     return Results.NoContent();
-});
+}).WithServerLifecycleGate();
 
 api.MapGet("/servers/{id}/config", async (
     string id,
@@ -617,7 +630,7 @@ api.MapPost("/servers/{id}/autostart", async (string id, AutostartRequest req, S
         return Results.BadRequest(new { error = "Autostart is supported for Windows BareMetal Runner servers." });
     var (ok, error) = await runners.SetAutostartAsync(def, req.Enabled, ct);
     return ok ? Results.Ok(new { enabled = req.Enabled }) : Results.BadRequest(new { error });
-});
+}).WithServerLifecycleGate();
 
 static string ModUnsupportedReason(ServerDef def) => def.SteamAppId switch
 {
@@ -655,7 +668,7 @@ api.MapPost("/servers/{id}/mods/install", async (string id, ModInstallRequest re
     if (mgr is null) return Results.BadRequest(new ModInstallResult(false, null, "Mod management not supported for this game."));
     var result = await mgr.InstallFromUrlAsync(def, req.Url, req.DisplayName, ct);
     return result.Ok ? Results.Ok(result) : Results.BadRequest(result);
-});
+}).WithServerLifecycleGate();
 api.MapDelete("/servers/{id}/mods/{modId}", async (string id, string modId, ServerRegistry reg, GameServerControl.Agent.Mods.ModManagerRegistry mods, CancellationToken ct) =>
 {
     var def = reg.Get(id);
@@ -664,7 +677,7 @@ api.MapDelete("/servers/{id}/mods/{modId}", async (string id, string modId, Serv
     if (mgr is null) return Results.BadRequest(new { error = "Mod management not supported for this game." });
     var ok = await mgr.UninstallAsync(def, modId, ct);
     return ok ? Results.Ok(new { uninstalled = modId }) : Results.NotFound(new { error = "Mod not found." });
-});
+}).WithServerLifecycleGate();
 api.MapGet("/servers/{id}/mods/updates", async (string id, ServerRegistry reg, GameServerControl.Agent.Mods.ModManagerRegistry mods, CancellationToken ct) =>
 {
     var def = reg.Get(id);
@@ -689,7 +702,7 @@ api.MapPost("/servers/{id}/mods/{modId}/update", async (string id, string modId,
     // or writing metadata. Do not try to roll back a mismatched update afterward.
     var result = await mgr.InstallFromUrlAsync(def, req.Url, req.DisplayName, ct, expectedModId: modId);
     return result.Ok ? Results.Ok(result) : Results.BadRequest(result);
-});
+}).WithServerLifecycleGate();
 
 api.MapGet("/servers/{id}/rcon/players", async (string id, ServerRegistry reg, RconService rcon, CancellationToken ct) =>
 {
@@ -720,14 +733,14 @@ api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> 
     {
         return Results.BadRequest(new { error = ex.Message });
     }
-});
+}).WithServerLifecycleGate();
 
 api.MapGet("/servers/{id}/status", async (string id, ServerOrchestrator orch, CancellationToken ct) =>
 {
     try { return Results.Ok(await orch.RefreshStatusAsync(id, ct)); }
     catch (KeyNotFoundException) { return Results.NotFound(); }
 });
-api.MapGet("/status", (StatusTracker tracker) => Results.Ok(tracker.Snapshot()));
+api.MapGet("/status", (ServerRegistry reg, StatusTracker tracker) => Results.Ok(reg.All.Select(def => tracker.Get(def.Id))));
 api.MapPost("/servers/{id}/start", async (string id, ServerOrchestrator orch, ServerRegistry reg, StatusTracker tracker, PublicRelayManager relay, ServerLifecycleGate lifecycleGate, CancellationToken ct) =>
 {
     var result = await orch.StartAsync(id, ct);
@@ -828,6 +841,7 @@ api.MapPost("/servers/{id}/backups/{name}/restore", async (string id, string nam
 api.MapDelete("/servers/{id}/backups/{name}", async (string id, string name, BackupService backups, CancellationToken ct) =>
 {
     try { return await backups.DeleteAsync(id, name, ct) ? Results.NoContent() : Results.NotFound(); }
+    catch (ServerLifecycleBusyException ex) { return Results.Conflict(new { error = ex.Message, code = "busy" }); }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
     catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
 }).RequireAuthorization("admin");
@@ -849,7 +863,7 @@ api.MapPost("/servers/{id}/schedule", async (string id, MaintenanceSchedule sche
     {
         return Results.BadRequest(new { applied = false, error = ex.Message });
     }
-});
+}).WithServerLifecycleGate();
 api.MapDelete("/servers/{id}/schedule", async (string id, ServerRegistry reg, MaintenanceScheduler sched, CancellationToken ct) =>
 {
     if (reg.Get(id) is null) return Results.NotFound();
@@ -862,7 +876,7 @@ api.MapDelete("/servers/{id}/schedule", async (string id, ServerRegistry reg, Ma
     {
         return Results.BadRequest(new { error = ex.Message });
     }
-});
+}).WithServerLifecycleGate();
 
 api.MapPost("/discord/test", async (DiscordWebhookTestRequest req, DiscordNotifier notifier, CancellationToken ct) =>
 {

@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using GameServerControl.Agent.Auth;
 using GameServerControl.Agent.Hyperv;
 using GameServerControl.Agent.Mods;
+using GameServerControl.Agent.Servers;
 using GameServerControl.Shared;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -74,6 +75,7 @@ public sealed class AgentTestFactory : WebApplicationFactory<global::GameServerC
     public string AlphaLogPath { get; }
     public string BetaLogPath { get; }
     public FakeWindowsRunnerServiceManager FakeRunner { get; } = new();
+    public FakeMaintenanceCleanup FakeMaintenance { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -92,6 +94,8 @@ public sealed class AgentTestFactory : WebApplicationFactory<global::GameServerC
         });
         builder.ConfigureServices(services =>
         {
+            services.RemoveAll<IServerMaintenanceCleanup>();
+            services.AddSingleton<IServerMaintenanceCleanup>(FakeMaintenance);
             services.RemoveAll<IWindowsRunnerServiceManager>();
             services.AddSingleton(FakeRunner);
             services.AddSingleton<IWindowsRunnerServiceManager>(sp => sp.GetRequiredService<FakeWindowsRunnerServiceManager>());

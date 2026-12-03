@@ -75,6 +75,10 @@ public sealed class ServerConfigFileService
     private const int MaxDiscoveredFiles = 500;
     private const int MaxHistoryPerFile = 20;
 
+    // Bounded striped locks also protect aliases for the same physical path.
+    private readonly SemaphoreSlim[] _writeGates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+    private SemaphoreSlim WriteGate(string path) => _writeGates[(int)((uint)PathComparer().GetHashCode(path) % (uint)_writeGates.Length)];
+
     private readonly ServerRegistry _registry;
     private readonly ILogger<ServerConfigFileService> _logger;
 
@@ -162,27 +166,33 @@ public sealed class ServerConfigFileService
     {
         if (request is null) throw new ArgumentNullException(nameof(request));
         var (_, root, full) = ResolveExistingAllowedFile(serverId, request.Path);
-        var current = await ReadBoundedAsync(full, ct);
-        EnsureExpectedHash(current, request.ExpectedSha256);
-        ValidateText(full, request.Content ?? string.Empty);
+        var gate = WriteGate(full);
+        await gate.WaitAsync(ct);
+        try
+        {
+            var current = await ReadBoundedAsync(full, ct);
+            EnsureExpectedHash(current, request.ExpectedSha256);
+            ValidateText(full, request.Content ?? string.Empty);
 
-        var encoding = DetectEncoding(current);
-        var next = Encode(request.Content ?? string.Empty, encoding);
-        if (next.LongLength > MaxFileBytes)
-            throw new InvalidDataException($"Config file would exceed the {MaxFileBytes / 1024} KB limit.");
+            var encoding = DetectEncoding(current);
+            var next = Encode(request.Content ?? string.Empty, encoding);
+            if (next.LongLength > MaxFileBytes)
+                throw new InvalidDataException($"Config file would exceed the {MaxFileBytes / 1024} KB limit.");
 
-        var backupId = await BackupCurrentAsync(root, full, current, ct);
-        await AtomicWriteAsync(full, next, ct);
-        TrimHistory(root, full);
+            var backupId = await BackupCurrentAsync(root, full, current, ct);
+            await AtomicWriteAsync(full, next, ct);
+            TrimHistory(root, full);
 
-        var info = new FileInfo(full);
-        _logger.LogInformation("Updated config file {Path} for server {ServerId}", ToRelative(root, full), serverId);
-        return new ServerConfigFileWriteResult(
-            ToRelative(root, full),
-            Hash(next),
-            next.LongLength,
-            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
-            backupId);
+            var info = new FileInfo(full);
+            _logger.LogInformation("Updated config file {Path} for server {ServerId}", ToRelative(root, full), serverId);
+            return new ServerConfigFileWriteResult(
+                ToRelative(root, full),
+                Hash(next),
+                next.LongLength,
+                new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
+                backupId);
+        }
+        finally { gate.Release(); }
     }
 
     public Task<ServerConfigFileHistoryEntry[]> HistoryAsync(string serverId, string relativePath, CancellationToken ct = default)
@@ -213,27 +223,33 @@ public sealed class ServerConfigFileService
             throw new ArgumentException("Invalid backup id.", nameof(request));
 
         var (_, root, full) = ResolveExistingAllowedFile(serverId, request.Path);
-        var current = await ReadBoundedAsync(full, ct);
-        EnsureExpectedHash(current, request.ExpectedSha256);
+        var gate = WriteGate(full);
+        await gate.WaitAsync(ct);
+        try
+        {
+            var current = await ReadBoundedAsync(full, ct);
+            EnsureExpectedHash(current, request.ExpectedSha256);
 
-        var historyDir = HistoryDirectory(root, full);
-        var backup = Path.Combine(historyDir, request.BackupId);
-        if (!File.Exists(backup) || IsSymlink(backup)) throw new FileNotFoundException("Config history entry not found.");
-        var restored = await ReadBoundedAsync(backup, ct);
-        ValidateText(full, Decode(restored));
+            var historyDir = HistoryDirectory(root, full);
+            var backup = Path.Combine(historyDir, request.BackupId);
+            if (!File.Exists(backup) || IsSymlink(backup)) throw new FileNotFoundException("Config history entry not found.");
+            var restored = await ReadBoundedAsync(backup, ct);
+            ValidateText(full, Decode(restored));
 
-        var undoId = await BackupCurrentAsync(root, full, current, ct);
-        await AtomicWriteAsync(full, restored, ct);
-        TrimHistory(root, full);
+            var undoId = await BackupCurrentAsync(root, full, current, ct);
+            await AtomicWriteAsync(full, restored, ct);
+            TrimHistory(root, full);
 
-        var info = new FileInfo(full);
-        _logger.LogInformation("Restored config file {Path} for server {ServerId} from {BackupId}", ToRelative(root, full), serverId, request.BackupId);
-        return new ServerConfigFileWriteResult(
-            ToRelative(root, full),
-            Hash(restored),
-            restored.LongLength,
-            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
-            undoId);
+            var info = new FileInfo(full);
+            _logger.LogInformation("Restored config file {Path} for server {ServerId} from {BackupId}", ToRelative(root, full), serverId, request.BackupId);
+            return new ServerConfigFileWriteResult(
+                ToRelative(root, full),
+                Hash(restored),
+                restored.LongLength,
+                new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
+                undoId);
+        }
+        finally { gate.Release(); }
     }
 
     private ServerDef GetServer(string serverId)

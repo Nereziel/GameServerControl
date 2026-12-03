@@ -27,10 +27,9 @@ public sealed class ServerDeletionService
     private readonly BackupService _backups;
     private readonly LocalProcessService _local;
     private readonly LogTailService _tail;
-    private readonly MaintenanceScheduler _scheduler;
+    private readonly ServerRemovalCleanup _removal;
     private readonly ServerLifecycleGate _lifecycle;
     private readonly IWindowsRunnerServiceManager _runners;
-    private readonly PublicRelayManager _relay;
     private readonly IConfiguration _cfg;
     private readonly IHostEnvironment _env;
     private readonly ILogger<ServerDeletionService> _logger;
@@ -42,10 +41,9 @@ public sealed class ServerDeletionService
         BackupService backups,
         LocalProcessService local,
         LogTailService tail,
-        MaintenanceScheduler scheduler,
+        ServerRemovalCleanup removal,
         ServerLifecycleGate lifecycle,
         IWindowsRunnerServiceManager runners,
-        PublicRelayManager relay,
         IConfiguration cfg,
         IHostEnvironment env,
         ILogger<ServerDeletionService> logger)
@@ -56,10 +54,9 @@ public sealed class ServerDeletionService
         _backups = backups;
         _local = local;
         _tail = tail;
-        _scheduler = scheduler;
+        _removal = removal;
         _lifecycle = lifecycle;
         _runners = runners;
-        _relay = relay;
         _cfg = cfg;
         _env = env;
         _logger = logger;
@@ -126,8 +123,7 @@ public sealed class ServerDeletionService
         var deprovisioned = false;
         try
         {
-            if (OperatingSystem.IsWindows())
-                await _scheduler.ApplyAsync(id, null, ct);
+            await _removal.PrepareAsync(id, ct);
             if (_runners.Supports(def))
             {
                 var cleanup = await _runners.DeprovisionAsync(def, ct);
@@ -150,7 +146,7 @@ public sealed class ServerDeletionService
             if (!_store.Delete(id))
                 return new DeleteServerResult(false, "definition_delete_failed",
                     "Server files were deleted but the definition could not be removed.", deleteRoot, backupCreated);
-            await _relay.RemoveServerAsync(id, CancellationToken.None);
+            await _removal.CompleteAsync(id);
         }
         catch (Exception ex)
         {

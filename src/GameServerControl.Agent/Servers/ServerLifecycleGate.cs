@@ -29,7 +29,7 @@ public sealed class ServerLifecycleGate
     public Task<ActionResult> RunExclusiveAsync(
         string serverId, Func<Task<ActionResult>> operation, CancellationToken ct = default)
         => RunExclusiveAsync(serverId, operation, () => new ActionResult(false,
-            "Another Start, Stop, Restart, Update or Restore operation is already running for this server.",
+            "Another lifecycle operation is already running for this server.",
             Guid.NewGuid().ToString("n")), ct);
 
     public async Task<T> RunExclusiveAsync<T>(
@@ -115,4 +115,25 @@ public sealed class ServerLifecycleGate
         }
         finally { state.Publication.Release(); }
     }
+}
+
+public sealed class ServerLifecycleBusyException : InvalidOperationException
+{
+    public ServerLifecycleBusyException() : base("Another lifecycle operation is running for this server.") { }
+}
+
+/// <summary>Protect endpoint-owned mutations that do not acquire the service-level gate themselves.</summary>
+public static class ServerLifecycleEndpointExtensions
+{
+    public static RouteHandlerBuilder WithServerLifecycleGate(this RouteHandlerBuilder builder)
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            if (http.Request.RouteValues["id"] is not string id || string.IsNullOrWhiteSpace(id))
+                return Results.BadRequest(new { error = "Server ID is required." });
+            var gate = http.RequestServices.GetRequiredService<ServerLifecycleGate>();
+            return await gate.RunExclusiveAsync<object?>(id, async () => await next(context),
+                () => Results.Conflict(new { error = "Another lifecycle operation is running.", code = "busy" }),
+                http.RequestAborted);
+        });
 }

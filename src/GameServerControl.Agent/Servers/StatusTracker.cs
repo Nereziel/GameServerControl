@@ -11,7 +11,7 @@ public sealed class StatusTracker
     private readonly ConcurrentDictionary<string, ConcurrentQueue<ServerStatusSample>> _history = new();
 
     public ServerStatus Get(string id) =>
-        _byId.GetOrAdd(id, _ => new ServerStatus(id, VmState.Unknown, ProcessState.Unknown, null, null, null, null));
+        _byId.TryGetValue(id, out var status) ? status : new ServerStatus(id, VmState.Unknown, ProcessState.Unknown, null, null, null, null);
 
     public ServerStatus Update(string id, Func<ServerStatus, ServerStatus> updater)
     {
@@ -30,6 +30,12 @@ public sealed class StatusTracker
     }
 
     public IEnumerable<ServerStatus> Snapshot() => _byId.Values.ToArray();
+
+    public void Remove(string id)
+    {
+        _byId.TryRemove(id, out _);
+        _history.TryRemove(id, out _);
+    }
 
     private void Record(ServerStatus status)
     {
