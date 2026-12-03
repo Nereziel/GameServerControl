@@ -33,7 +33,7 @@ public sealed class PermanentDeletionRecoveryTests
             client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", AgentTestFactory.AdminToken);
             var registry = app.Services.GetRequiredService<ServerRegistry>();
             var store = app.Services.GetRequiredService<ServerStore>();
-            var def = store.Update("alpha", registry.Get("alpha")! with { GuestWorkingDir = game, GuestExePath = exe });
+            var def = store.Update("alpha", registry.Get("alpha")! with { GuestWorkingDir = game, GuestExePath = exe, DiscordWebhookUrl = null });
 
             // Simulate process loss after filesystem deletion but before registry persistence.
             Assert.Throws<IOException>(() => store.CommitPermanentDeletion(def, game, true, false,
@@ -80,7 +80,7 @@ public sealed class PermanentDeletionRecoveryTests
         Assert.NotNull(registry.Get("alpha"));
         Assert.True(store.Delete("alpha"));
         Assert.Null(store.PendingPermanentDeletion("alpha"));
-        Assert.NotNull(store.Add(def));
+        Assert.NotNull(store.Add(def with { DiscordWebhookUrl = null }));
         Assert.Null(store.PendingPermanentDeletion("alpha"));
     }
 }
