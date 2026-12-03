@@ -17,6 +17,55 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 STATE_TMP="$(mktemp -d)"
 trap 'rm -rf "$STATE_TMP"' EXIT
 
+# Preserve only committed Agent state. Refuse links/special files instead of
+# following paths out of the Agent directory while running as root.
+preserve_agent_state() {
+    local source="$1" destination="$2" name path target dir pattern part
+    local -a parts
+    [[ -d "$source" && ! -L "$source" && -d "$destination" && ! -L "$destination" ]] || {
+        echo "Agent state copy requires real source and destination directories." >&2; return 1;
+    }
+    for name in appsettings.json appsettings.json.bak servers.json servers.json.bak tokens.json tokens.json.bak public-relay.json public-relay.json.bak managed-hosts.json managed-hosts.json.bak remembered-browsers.json remembered-browsers.json.bak secret-protection.key agent.pfx install-jobs.json install-jobs.json.bak; do
+        path="$source/$name"
+        [[ -e "$path" || -L "$path" ]] || continue
+        [[ -f "$path" && ! -L "$path" ]] || { echo "Invalid Agent state file: $path" >&2; return 1; }
+        target="$destination/$name"
+        [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || {
+            echo "Invalid state destination: $target" >&2; return 1;
+        }
+        install -m 600 -- "$path" "$target" || return 1
+    done
+    for dir in diagnostics pending-deletions Logs/audit; do
+        pattern='*.json'
+        [[ "$dir" != Logs/audit ]] || pattern='audit-*.jsonl'
+        path="$source"
+        target="$destination"
+        IFS=/ read -r -a parts <<< "$dir"
+        for part in "${parts[@]}"; do
+            path="$path/$part"
+            target="$target/$part"
+            [[ -e "$path" || -L "$path" ]] || break
+            [[ -d "$path" && ! -L "$path" ]] || { echo "Invalid Agent state directory: $path" >&2; return 1; }
+            [[ ! -L "$target" && ( ! -e "$target" || -d "$target" ) ]] || {
+                echo "Invalid state destination: $target" >&2; return 1;
+            }
+            mkdir -p -m 700 -- "$target" || return 1
+        done
+        [[ "$path" == "$source/$dir" && -d "$path" && ! -L "$path" ]] || continue
+        for path in "$source/$dir/"$pattern; do
+            [[ -e "$path" || -L "$path" ]] || continue
+            [[ -f "$path" && ! -L "$path" ]] || { echo "Invalid Agent state file: $path" >&2; return 1; }
+            name="$(basename -- "$path")"
+            target="$destination/$dir/$name"
+            [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || {
+                echo "Invalid state destination: $target" >&2; return 1;
+            }
+            install -m 600 -- "$path" "$target" || return 1
+        done
+    done
+    return 0
+}
+
 echo "=== GameServerControl Agent — Linux install ==="
 echo "Install dir : $INSTALL_DIR"
 echo "Service user: $SERVICE_USER"
@@ -59,12 +108,7 @@ fi
 # master key must travel with its ciphertext or existing encrypted state becomes unrecoverable.
 if [[ -d "$INSTALL_DIR" ]]; then
   chmod 700 "$INSTALL_DIR"
-  for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do
-    if [[ -f "$INSTALL_DIR/$f" ]]; then
-      chmod 600 "$INSTALL_DIR/$f"
-      cp "$INSTALL_DIR/$f" "$STATE_TMP/$f"
-    fi
-  done
+  preserve_agent_state "$INSTALL_DIR" "$STATE_TMP"
 fi
 
 # 5) Move into place
@@ -74,9 +118,7 @@ rm -rf "$INSTALL_DIR"
 mv "$INSTALL_DIR.tmp" "$INSTALL_DIR"
 chmod +x "$INSTALL_DIR/GameServerControl.Agent" 2>/dev/null || true
 
-for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do
-  [[ -f "$STATE_TMP/$f" ]] && cp "$STATE_TMP/$f" "$INSTALL_DIR/$f"
-done
+preserve_agent_state "$STATE_TMP" "$INSTALL_DIR"
 
 # Managed roots match GameProfile.DefaultInstallPath + the systemd BackupRoot override.
 mkdir -p "$GAME_ROOT" "$BACKUP_ROOT"

@@ -95,6 +95,81 @@ function Set-AgentDirectoryAcl {
     if ($LASTEXITCODE -ne 0) { throw "Failed to grant Agent file access to SYSTEM and Administrators: $($fileAclOutput -join ' | ')" }
 }
 
+# Copy only known committed state, not the old binaries or arbitrary directory contents.
+# Destination must already have the protected Agent ACL.
+function Copy-AgentState {
+    param([Parameter(Mandatory = $true)][string]$Source,
+          [Parameter(Mandatory = $true)][string]$Destination)
+
+    function Get-PlainStateItem {
+        param([string]$Path)
+        try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { return $null }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to preserve reparse-point state: $Path"
+        }
+        return $item
+    }
+
+    $sourceItem = Get-PlainStateItem $Source
+    $destItem = Get-PlainStateItem $Destination
+    if ($null -eq $sourceItem -or -not $sourceItem.PSIsContainer -or
+        $null -eq $destItem -or -not $destItem.PSIsContainer) {
+        throw 'Agent state copy requires existing directories.'
+    }
+
+    function Copy-PlainStateFile {
+        param($Item, [string]$Target)
+        if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Expected a regular state file: $($Item.FullName)"
+        }
+        $targetItem = Get-PlainStateItem $Target
+        if ($null -ne $targetItem -and $targetItem.PSIsContainer) {
+            throw "Expected a state file destination: $Target"
+        }
+        Copy-Item -LiteralPath $Item.FullName -Destination $Target -Force -ErrorAction Stop
+    }
+
+    $preserve = @('appsettings.json', 'appsettings.json.bak', 'servers.json', 'servers.json.bak', 'tokens.json', 'tokens.json.bak', 'public-relay.json', 'public-relay.json.bak', 'managed-hosts.json', 'managed-hosts.json.bak', 'remembered-browsers.json', 'remembered-browsers.json.bak', 'secret-protection.key', 'agent.pfx', 'install-jobs.json', 'install-jobs.json.bak')
+    foreach ($name in $preserve) {
+        $item = Get-PlainStateItem (Join-Path $Source $name)
+        if ($null -ne $item) {
+            Copy-PlainStateFile $item (Join-Path $Destination $name)
+        }
+    }
+
+    $directories = @(
+        @{ Path = 'diagnostics'; Pattern = '*.json' }
+        @{ Path = 'pending-deletions'; Pattern = '*.json' }
+        @{ Path = 'Logs/audit'; Pattern = 'audit-*.jsonl' }
+    )
+    foreach ($spec in $directories) {
+        # Inspect each ancestor separately so Logs/audit cannot traverse a junction.
+        $src = $Source
+        $dst = $Destination
+        $missing = $false
+        foreach ($part in ($spec.Path -split '/')) {
+            $src = Join-Path $src $part
+            $dst = Join-Path $dst $part
+            $item = Get-PlainStateItem $src
+            if ($null -eq $item) { $missing = $true; break }
+            if (-not $item.PSIsContainer) { throw "Expected a state directory: $src" }
+            $targetDir = Get-PlainStateItem $dst
+            if ($null -eq $targetDir) {
+                New-Item -ItemType Directory -Path $dst -ErrorAction Stop | Out-Null
+            } elseif (-not $targetDir.PSIsContainer) {
+                throw "Expected a state directory: $dst"
+            }
+        }
+        if ($missing) { continue }
+        foreach ($item in @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop)) {
+            if ($item.Name -like $spec.Pattern) {
+                Copy-PlainStateFile $item (Join-Path $dst $item.Name)
+            }
+        }
+    }
+}
+
 function Set-RunnerDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -267,17 +342,6 @@ if (Test-Path -LiteralPath $agentDir) {
 }
 
 Write-Step "Installing Agent to $agentDir"
-$preserve = @('appsettings.json', 'servers.json', 'tokens.json', 'public-relay.json', 'managed-hosts.json', 'managed-hosts.json.bak', 'secret-protection.key')
-$backupDir = Join-Path $tmpRoot 'preserved'
-New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-foreach ($f in $preserve) {
-    $src = Join-Path $agentDir $f
-    if (Test-Path $src) {
-        Copy-Item $src $backupDir -Force
-        Write-Skip "Preserving $f"
-    }
-}
-
 # Rollback previous Agent payload: keep the complete old directory until the replacement service is healthy.
 if (Test-Path $previousAgentDir) { Remove-Item $previousAgentDir -Recurse -Force }
 if (Test-Path $agentDir) {
@@ -287,9 +351,11 @@ if (Test-Path $agentDir) {
 New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
 Set-AgentDirectoryAcl -Path $agentDir
 Expand-Archive -Path $agentZip -DestinationPath $agentDir -Force
-foreach ($f in $preserve) {
-    $src = Join-Path $backupDir $f
-    if (Test-Path $src) { Copy-Item $src (Join-Path $agentDir $f) -Force }
+if ($hadPreviousAgent) {
+    # Never stage machine-decryptable DPAPI state in the interactive user's TEMP.
+    # Agent.previous remains intact for rollback if copying or health checks fail.
+    Copy-AgentState -Source $previousAgentDir -Destination $agentDir
+    Write-Ok 'Preserved Agent configuration, credentials, certificate, sessions, diagnostics and recovery journals.'
 }
 
 $appSettings = Join-Path $agentDir 'appsettings.json'
