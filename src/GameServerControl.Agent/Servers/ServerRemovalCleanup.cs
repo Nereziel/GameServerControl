@@ -17,12 +17,16 @@ public sealed class ServerRemovalCleanup(
     public Task PrepareAsync(string id, CancellationToken ct)
         => scheduler.RemoveForDeletedServerAsync(id, ct);
 
-    public async Task<bool> CompleteAsync(string id)
+    // Persist remote cleanup before removing the definition; a crash afterward
+    // cannot orphan the route merely because the server is no longer registered.
+    public Task<bool> StageRelayAsync(string id, CancellationToken ct)
+        => relay.RemoveServerAsync(id, ct);
+
+    public void Complete(string id)
     {
         tail.Stop(id);
         tracker.Remove(id);
         updates.Remove(id);
         alerts.Remove(id);
-        return await relay.RemoveServerAsync(id, CancellationToken.None);
     }
 }

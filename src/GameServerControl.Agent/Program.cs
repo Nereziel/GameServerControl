@@ -510,8 +510,16 @@ api.MapDelete("/servers/{id}", async (
                 return Results.Json(new { error = "Could not remove scheduled maintenance: " + ex.Message },
                     statusCode: StatusCodes.Status502BadGateway);
             }
+            bool relayRemoved;
+            try { relayRemoved = await removal.StageRelayAsync(id, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return Results.Json(new { error = "Could not persist public relay cleanup. Check the Agent log." },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
             if (!store.Delete(id)) return Results.NotFound();
-            return await removal.CompleteAsync(id) ? Results.NoContent() :
+            removal.Complete(id);
+            return relayRemoved ? Results.NoContent() :
                 Results.Accepted(value: new { code = "relay_cleanup_pending", message = "Server removed; public relay cleanup is queued for retry." });
         }
         finally { if (deprovisioned) runners.CompleteDeprovision(id); }

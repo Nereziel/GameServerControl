@@ -24,6 +24,7 @@ public sealed class ServerStore
     private readonly ILogger<ServerStore> _logger;
     private readonly SecretProtector _protector;
     private readonly object _lock;
+    private readonly PermanentDeletionJournal _deletionJournal;
     private readonly Dictionary<string, InstallationReservation> _installations = new(StringComparer.OrdinalIgnoreCase);
 
     public ServerStore(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<ServerStore> logger)
@@ -35,6 +36,7 @@ public sealed class ServerStore
         _path = Path.IsPathRooted(configured) ? configured : Path.Combine(env.ContentRootPath, configured);
         var dataDir = cfg["Agent:DataDir"] ?? env.ContentRootPath;
         _protector = new SecretProtector(dataDir);
+        _deletionJournal = new PermanentDeletionJournal(Path.Combine(dataDir, "pending-deletions"));
         try { SecretFilePermissions.RestrictExisting(_path); }
         catch (Exception ex) { _logger.LogWarning(ex, "Could not restrict server state permissions for {Path}", _path); }
     }
@@ -52,6 +54,8 @@ public sealed class ServerStore
                 throw new InvalidOperationException($"Server with id '{normalized.Id}' already exists.");
             ValidateReservationConflict(normalized, reservation);
             ValidatePortConflicts(normalized, list, excludeId: null);
+            // A new server must never inherit an old deletion intent for the same ID.
+            _deletionJournal.Clear(normalized.Id);
             list.Add(normalized);
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
@@ -82,6 +86,10 @@ public sealed class ServerStore
             Validate(preserveNotifications ? normalized with { DiscordWebhookUrl = null } : normalized);
             ValidateReservationConflict(normalized, null);
             ValidatePortConflicts(normalized, list, id);
+            // Explicit full edits supersede old deletion identity; dedicated settings do not.
+            var pending = _deletionJournal.Read(current.Id);
+            if (pending is not null && !pending.Matches(normalized, normalized.GuestWorkingDir))
+                _deletionJournal.Clear(current.Id);
             list[idx] = normalized;
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
@@ -250,6 +258,59 @@ public sealed class ServerStore
         }
     }
 
+    public PermanentDeletionIntent? PendingPermanentDeletion(string id)
+    {
+        lock (_lock) return _deletionJournal.Read(id);
+    }
+
+    /// <summary>
+    /// Hold the persistence boundary during the final checks, receipt, file deletion
+    /// and registry removal. Never call this until the lifecycle gate is held and
+    /// the server is stopped and Runner/schedule/Relay cleanup is staged.
+    /// </summary>
+    public bool CommitPermanentDeletion(ServerDef expected, string root, bool backupCreated,
+        bool recoverMetadataOnly, Action verify, Action removeFiles)
+    {
+        lock (_lock)
+        {
+            var list = LoadAll();
+            var current = list.FirstOrDefault(x => string.Equals(x.Id, expected.Id, StringComparison.OrdinalIgnoreCase));
+            var intent = PermanentDeletionIntent.Create(expected, root, backupCreated);
+            if (current is null || !intent.Matches(current, current.GuestWorkingDir))
+                throw new InvalidOperationException("Server definition changed before permanent deletion.");
+
+            ValidateReservationConflict(current, null);
+            foreach (var other in list.Where(x => x.HostingMode == HostingMode.BareMetal &&
+                !string.Equals(x.Id, current.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!string.IsNullOrWhiteSpace(other.GuestWorkingDir) && FoldersOverlap(root, other.GuestWorkingDir))
+                    throw new InvalidOperationException("Server folder overlaps another registered server.");
+            }
+
+            // Includes final path, ancestor and reparse-point checks under the same
+            // lock used by Add, Update and installation reservations.
+            verify();
+            if (recoverMetadataOnly)
+            {
+                var recorded = _deletionJournal.Read(expected.Id);
+                if (recorded is null || !recorded.Matches(current, root) ||
+                    recorded.BackupCreated != backupCreated || !PermanentDeletionJournal.ConfirmedMissing(root))
+                    throw new InvalidOperationException("Previous deletion cannot be safely resumed.");
+                // Recovery NEVER invokes removeFiles, even if a stale caller supplies it.
+            }
+            else
+            {
+                // Receipt must exist before the first irreversible filesystem mutation.
+                _deletionJournal.Write(intent);
+                removeFiles();
+                if (!PermanentDeletionJournal.ConfirmedMissing(root))
+                    throw new IOException("The server directory is still present after deletion.");
+            }
+
+            return Delete(current.Id);
+        }
+    }
+
     public bool Delete(string id)
     {
         ServerDef? removedDef = null;
@@ -261,6 +322,8 @@ public sealed class ServerStore
             list.Remove(removedDef);
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
+            try { _deletionJournal.Clear(removedDef.Id); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not clear completed deletion receipt for {Id}", removedDef.Id); }
         }
 
         if (!WindowsFirewall.RemoveProgramRules(id, out var firewallError))
