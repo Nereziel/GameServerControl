@@ -1,6 +1,10 @@
 name: Agent soak test
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/agent-soak.yml'
+      - 'scripts/test-agent-package.ps1'
   workflow_dispatch:
     inputs:
       seconds:
@@ -34,7 +38,7 @@ jobs:
       - name: Publish and run isolated previous-release upgrade and soak
         shell: pwsh
         env:
-          SOAK_SECONDS: ${{ inputs.seconds }}
+          SOAK_SECONDS: ${{ inputs.seconds || '600' }}
           RID: ${{ matrix.rid }}
         run: |
           $seconds = 0
@@ -44,4 +48,9 @@ jobs:
           $version = (node scripts/version.mjs current | Out-String).Trim()
           dotnet publish src/GameServerControl.Agent -c Release -r $env:RID --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-soak
           if ($LASTEXITCODE -ne 0) { throw 'Agent publish failed.' }
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-soak -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds $seconds
+          if ($IsWindows) {
+            ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-soak -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds $seconds -AsService
+          } else {
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-soak -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds $seconds -AsService
+            if ($LASTEXITCODE -ne 0) { throw 'Native Linux service soak failed.' }
+          }

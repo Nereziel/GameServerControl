@@ -243,7 +243,7 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120 -AsService
 
       - name: Zip Windows packages
         shell: pwsh
@@ -312,7 +312,8 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}'
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120 -AsService
+          if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }
 
       - name: Stage deploy artifacts
         run: |

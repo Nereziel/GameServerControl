@@ -5,19 +5,37 @@ namespace GameServerControl.Agent.Hyperv;
 
 public sealed class PowerShellRunner : IDisposable
 {
-    private readonly Runspace _runspace;
+    private Runspace? _runspace;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ILogger<PowerShellRunner> _logger;
 
     public PowerShellRunner(ILogger<PowerShellRunner> logger)
     {
         _logger = logger;
+        // Linux BareMetal agents must not initialize the Windows-only Hyper-V
+        // PowerShell runtime. Even opening an unused runspace can write into
+        // HOME and abort a hardened systemd process. Windows initializes it
+        // only on first actual use, under the invocation gate.
+    }
+
+    private Runspace GetOrOpenRunspace()
+    {
+        if (_runspace is not null) return _runspace;
         // CreateDefault2 = only Microsoft.PowerShell.Core (skips Diagnostics snap-in,
         // which isn't shipped in the hosted SDK runtime payload).
         var iss = InitialSessionState.CreateDefault2();
         iss.ImportPSModule(new[] { "Hyper-V" });
-        _runspace = RunspaceFactory.CreateRunspace(iss);
-        _runspace.Open();
+        var runspace = RunspaceFactory.CreateRunspace(iss);
+        try
+        {
+            runspace.Open();
+            return _runspace = runspace;
+        }
+        catch
+        {
+            runspace.Dispose();
+            throw;
+        }
     }
 
     public Task<PsResult> RunScriptAsync(string script, IDictionary<string, object?>? parameters = null, CancellationToken ct = default)
@@ -44,11 +62,15 @@ public sealed class PowerShellRunner : IDisposable
 
     private async Task<PsResult> RunAsync(Action<PowerShell> build, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows())
+            return new PsResult([], ["Hyper-V and PowerShell Direct are supported only on Windows."], true);
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             using var ps = PowerShell.Create();
-            ps.Runspace = _runspace;
+            ps.Runspace = GetOrOpenRunspace();
             build(ps);
 
             var input = new PSDataCollection<PSObject>();
@@ -84,8 +106,8 @@ public sealed class PowerShellRunner : IDisposable
 
     public void Dispose()
     {
-        try { _runspace.Close(); } catch { /* ignore */ }
-        _runspace.Dispose();
+        try { _runspace?.Close(); } catch { /* ignore */ }
+        _runspace?.Dispose();
         _gate.Dispose();
     }
 }

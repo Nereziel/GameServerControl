@@ -31,7 +31,8 @@ const workflows = [
   '.github/workflows/build.yml',
   '.github/workflows/cloudflare-deploy.yml',
   '.github/workflows/release.yml',
-  '.github/workflows/runtime-integration.yml'
+  '.github/workflows/runtime-integration.yml',
+  '.github/workflows/agent-soak.yml'
 ];
 
 for (const workflow of workflows) {
