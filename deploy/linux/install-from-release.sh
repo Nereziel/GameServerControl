@@ -304,6 +304,12 @@ if [[ -d "$INSTALL_DIR" ]] && [[ -f "$INSTALL_DIR/GameServerControl.Agent" ]]; t
 elif [[ -d "$INSTALL_DIR" ]]; then
     rmdir -- "$INSTALL_DIR"
 fi
+# A missing parent created by mkdir -p under umask 077 would be root-only,
+# so the dedicated service account could not traverse to its own payload.
+install_parent="$(dirname -- "$INSTALL_DIR")"
+if [[ ! -e "$install_parent" ]]; then
+    install -d -m 755 -- "$install_parent"
+fi
 mkdir -p "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 tar -xzf "$tmp_dir/agent.tar.gz" -C "$INSTALL_DIR"
@@ -340,6 +346,25 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 else
     skip "Already exists."
 fi
+# The shipped hardened unit requires these paths to exist. Create only
+# missing defaults; do not recursively reset ownership of installed games
+# or backups on upgrades.
+runuser -u "$SERVICE_USER" -- test -x "$install_parent" ||
+    fail "Service account cannot traverse $install_parent. Existing ownership/permissions were not changed."
+
+step "Preparing default game and backup roots"
+if [[ ! -e /var/lib/gameservercontrol ]]; then
+    install -d -m 755 -- /var/lib/gameservercontrol
+fi
+for managed_root in /srv/gameservers /var/lib/gameservercontrol/backups; do
+    if [[ ! -e "$managed_root" ]]; then
+        install -d -m 750 -o "$SERVICE_USER" -g "$(id -gn "$SERVICE_USER")" -- "$managed_root"
+    fi
+    [[ -d "$managed_root" ]] || fail "Managed root is not a directory: $managed_root"
+    runuser -u "$SERVICE_USER" -- test -w "$managed_root" ||
+        fail "Service account cannot write $managed_root. Existing ownership was not changed."
+done
+
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do

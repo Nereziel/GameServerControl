@@ -242,3 +242,6 @@ jobs:
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
           if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }
+
+      - name: Exercise complete Linux release installer and failure recovery
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash scripts/test-linux-full-installer.sh publish/Agent-smoke "$(node scripts/version.mjs current)"
