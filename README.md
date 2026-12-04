@@ -133,6 +133,8 @@ The Agent runs as LocalSystem. Its configuration and executable directory must n
 notepad.exe 'C:\GameServerControl\Agent\appsettings.json'
 ```
 
+Restart the Agent after editing appsettings.json. The file is intentionally not hot-reloaded, because the persisted encrypted secret envelopes must not replace the running process's decrypted configuration.
+
 Use your actual installation path if customized. Do not grant `Users` or `Everyone` recursive access or take ownership of the entire directory merely to edit this file. Keep a protected backup of the configuration before editing. The same restriction applies to Agent backups; the per-server Runner ACLs are separate and must not be modified.
 
 ## Linux install

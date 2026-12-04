@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using System.Text.Json.Nodes;
 using GameServerControl.Agent.Security;
 using GameServerControl.Shared;
 
@@ -61,16 +61,23 @@ public static class FirstRunTokenGenerator
             {
                 EnsureAppSettingsExists(baseDir, appsettingsPath, token, protector, logger);
 
-                var json = File.ReadAllText(appsettingsPath);
-                var persisted = protector.Protect(token);
-                var updated = Regex.Replace(
-                    json,
-                    "\"ApiToken\"\\s*:\\s*\"[^\"]*\"",
-                    $"\"ApiToken\": \"{persisted}\"",
-                    RegexOptions.Singleline);
+                // Encrypt newly copied example secrets before making a backup.
+                AppSettingsSecretProtection.ProtectAndLoad(cfg, appsettingsPath, protector);
 
-                if (updated == json && !json.Contains("\"ApiToken\"", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Could not find ApiToken field in appsettings.json to update.");
+                var root = JsonNode.Parse(File.ReadAllText(appsettingsPath),
+                    new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+                    new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip })?.AsObject()
+                    ?? throw new InvalidDataException("Expected a JSON object in appsettings.json.");
+                var agentKey = root.Select(x => x.Key).FirstOrDefault(x => string.Equals(x, "Agent", StringComparison.OrdinalIgnoreCase));
+                if (agentKey is null || root[agentKey] is not JsonObject agent)
+                    throw new InvalidDataException("Expected an Agent object in appsettings.json.");
+                var tokenKey = agent.Select(x => x.Key).FirstOrDefault(x => string.Equals(x, "ApiToken", StringComparison.OrdinalIgnoreCase));
+                if (tokenKey is null)
+                    throw new InvalidDataException("Could not find Agent:ApiToken in appsettings.json.");
+
+                // Never replace a nested PublicRelay:ApiToken or another token.
+                agent[tokenKey] = protector.Protect(token);
+                var updated = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
 
                 var backup = appsettingsPath + ".bak";
                 File.Copy(appsettingsPath, backup, overwrite: true);

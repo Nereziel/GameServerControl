@@ -167,13 +167,14 @@ try {
     $managed = ($created.Body | ConvertFrom-Json).token
     if ([string]::IsNullOrWhiteSpace($managed)) { throw 'Managed token was not returned.' }
     Assert-Status (Invoke-Probe '/api/servers' $managed) 200 'Managed Admin credential'
-    Stop-Agent
 
     $stored = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
     $envelope = $stored.Agent.ApiToken
     if ($envelope -notlike 'enc:v1:*' -or $envelope -eq $bootstrap) {
         throw 'Bootstrap credential was not protected in persisted configuration.'
     }
+    Assert-Status (Invoke-Probe '/api/servers' $envelope) 401 'Encrypted envelope must not authenticate'
+    Stop-Agent
     $tokenState = Join-Path $original 'tokens.json'
     if ((Get-Content -LiteralPath $tokenState -Raw).Contains($managed)) {
         throw 'Managed token persisted as reusable plaintext.'
@@ -190,6 +191,7 @@ try {
     Start-Agent $replacement 'replacement'
     Verify-Access
     Assert-Status (Invoke-Probe '/api/servers' $managed) 200 'Preserved managed Admin credential'
+    Assert-Status (Invoke-Probe '/api/servers' $envelope) 401 'Preserved encrypted envelope must not authenticate'
     Remove-Item -LiteralPath (Join-Path $replacement '.update-health-token') -Force
     Assert-Status (Invoke-Probe '/api/health' $healthToken) 401 'Revoked update-health credential'
     Stop-Agent
