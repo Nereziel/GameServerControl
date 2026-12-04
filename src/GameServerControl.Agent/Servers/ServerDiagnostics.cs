@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -26,6 +25,7 @@ public sealed class ServerDiagnostics
     private sealed class State
     {
         public readonly object Gate = new();
+        public bool Retired;
         public readonly Queue<DiagnosticEvent> Events = new();
         public readonly Dictionary<string, DiagnosticOperation> Operations = new(StringComparer.OrdinalIgnoreCase);
         public DateTimeOffset? LastUnexpectedStopAt;
@@ -33,7 +33,9 @@ public sealed class ServerDiagnostics
         public DateTimeOffset? LastManualRestartAt;
     }
 
-    private readonly ConcurrentDictionary<string, State> _states = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, State> _states = new(StringComparer.Ordinal);
+    private readonly object _statesGate = new();
+    private readonly ServerRegistry? _registry;
     private readonly string? _storageRoot;
     private readonly ILogger<ServerDiagnostics>? _logger;
 
@@ -43,10 +45,38 @@ public sealed class ServerDiagnostics
         "Backup", "Restore", "Update", "ApplyConfig", "RelayUnavailable", "LowDisk"
     };
 
-    public ServerDiagnostics(string? storageRoot = null, ILogger<ServerDiagnostics>? logger = null)
+    public ServerDiagnostics(string? storageRoot = null, ILogger<ServerDiagnostics>? logger = null,
+        ServerRegistry? registry = null)
     {
         _storageRoot = storageRoot;
         _logger = logger;
+        _registry = registry;
+    }
+
+    private State For(string id)
+    {
+        lock (_statesGate)
+        {
+            if (!_states.TryGetValue(id, out var state))
+                _states[id] = state = LoadState(id);
+            return state;
+        }
+    }
+
+    public void Remove(string id)
+    {
+        lock (_statesGate)
+        {
+            // A tracked operation may finish after the lifecycle gate is released.
+            // Retire its captured state before removing persistent history.
+            if (_states.Remove(id, out var state))
+                lock (state.Gate) state.Retired = true;
+            if (_storageRoot is not null)
+            {
+                try { File.Delete(EventFile(id)); }
+                catch (DirectoryNotFoundException) { }
+            }
+        }
     }
 
     private string EventFile(string id)
@@ -128,65 +158,82 @@ public sealed class ServerDiagnostics
 
     public void Record(string id, string kind, string severity, string message)
     {
-        var state = _states.GetOrAdd(id, LoadState);
+        if (_registry is not null && _registry.Get(id) is null) return;
+        var state = For(id);
         lock (state.Gate)
         {
-            var now = DateTimeOffset.UtcNow;
-            state.Events.Enqueue(new DiagnosticEvent(now, kind, severity, message));
-            while (state.Events.Count > MaxEvents) state.Events.Dequeue();
-            if (kind == "UnexpectedStop") state.LastUnexpectedStopAt = now;
-            if (kind == "RecoveryObserved") state.LastRecoveryObservedAt = now;
-            if (kind == "ManualRestart") state.LastManualRestartAt = now;
-            if (PersistedKinds.Contains(kind)) SaveEvents(id, state);
+            if (state.Retired || (_registry is not null && _registry.Get(id) is null)) return;
+            RecordCore(id, state, kind, severity, message);
         }
+    }
+
+    // Caller holds the state gate. Never look up a replacement State while
+    // finishing an old operation; its identity may now belong to another server.
+    private void RecordCore(string id, State state, string kind, string severity, string message)
+    {
+        var now = DateTimeOffset.UtcNow;
+        state.Events.Enqueue(new DiagnosticEvent(now, kind, severity, message));
+        while (state.Events.Count > MaxEvents) state.Events.Dequeue();
+        if (kind == "UnexpectedStop") state.LastUnexpectedStopAt = now;
+        if (kind == "RecoveryObserved") state.LastRecoveryObservedAt = now;
+        if (kind == "ManualRestart") state.LastManualRestartAt = now;
+        if (PersistedKinds.Contains(kind)) SaveEvents(id, state);
     }
 
     public DiagnosticSnapshot Snapshot(string id)
     {
-        var state = _states.GetOrAdd(id, LoadState);
+        var state = For(id);
         lock (state.Gate)
-            return new DiagnosticSnapshot(
-                state.LastUnexpectedStopAt,
-                state.LastRecoveryObservedAt,
-                state.LastManualRestartAt,
-                new Dictionary<string, DiagnosticOperation>(state.Operations),
-                state.Events.Reverse().ToArray());
+            return state.Retired
+                ? new DiagnosticSnapshot(null, null, null, new Dictionary<string, DiagnosticOperation>(), [])
+                : new DiagnosticSnapshot(
+                    state.LastUnexpectedStopAt,
+                    state.LastRecoveryObservedAt,
+                    state.LastManualRestartAt,
+                    new Dictionary<string, DiagnosticOperation>(state.Operations),
+                    state.Events.Reverse().ToArray());
     }
 
-    private void Begin(string id, string operation)
+    private bool Begin(string id, State state, string operation, ServerDef? server)
     {
-        var state = _states.GetOrAdd(id, LoadState);
         lock (state.Gate)
+        {
+            if (state.Retired || (_registry is not null &&
+                (server is null || !ReferenceEquals(_registry.Get(id), server)))) return false;
             state.Operations[operation] = new DiagnosticOperation(DateTimeOffset.UtcNow, null, "Running", "In progress");
-        Record(id, operation, "Info", operation + " started");
+            RecordCore(id, state, operation, "Info", operation + " started");
+            return true;
+        }
     }
 
-    private void Finish(string id, string operation, bool success, string message)
+    private bool Finish(string id, State state, string operation, bool success)
     {
-        var state = _states.GetOrAdd(id, LoadState);
-        // Result messages from game tools can contain paths, credentials or remote output.
-        // Diagnostics use a safe, generic result; details remain in the existing action response.
         var safe = success ? "Completed successfully" : "Failed; review the Agent log or action response";
         lock (state.Gate)
         {
+            if (state.Retired) return false;
             var start = state.Operations.TryGetValue(operation, out var old)
                 ? old.StartedAt : DateTimeOffset.UtcNow;
             state.Operations[operation] = new DiagnosticOperation(start, DateTimeOffset.UtcNow,
                 success ? "Success" : "Failed", safe);
+            RecordCore(id, state, operation, success ? "Success" : "Error", operation + ": " + safe);
+            return true;
         }
-        Record(id, operation, success ? "Success" : "Error", operation + ": " + safe);
     }
 
     public async Task<ActionResult> TrackAsync(
         string id, string operation, Func<Task<ActionResult>> run,
         ServerDef? server, DiscordNotifier discord, CancellationToken ct = default)
     {
-        Begin(id, operation);
+        if (_registry is not null && (server is null || !ReferenceEquals(_registry.Get(id), server)))
+            return await run();
+        var state = For(id);
+        if (!Begin(id, state, operation, server)) return await run();
         try
         {
             var result = await run();
-            Finish(id, operation, result.Success, result.Message);
-            if (server is not null && discord.IsConfigured(server))
+            if (Finish(id, state, operation, result.Success) &&
+                server is not null && discord.IsConfigured(server))
             {
                 if (!result.Success)
                     _ = discord.SendAsync(server, DiscordNotifier.Kind.Warn,
@@ -199,13 +246,13 @@ public sealed class ServerDiagnostics
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Finish(id, operation, false, "Cancelled");
+            Finish(id, state, operation, false);
             throw;
         }
         catch (Exception)
         {
-            Finish(id, operation, false, "Unexpected error");
-            if (server is not null && discord.IsConfigured(server))
+            if (Finish(id, state, operation, false) &&
+                server is not null && discord.IsConfigured(server))
                 _ = discord.SendAsync(server, DiscordNotifier.Kind.Warn,
                     operation + " failed", "Unexpected error; check the Agent logs.", CancellationToken.None);
             throw;

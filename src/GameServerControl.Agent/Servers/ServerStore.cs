@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using GameServerControl.Agent.Networking;
 using GameServerControl.Agent.Notifications;
 using GameServerControl.Agent.Security;
@@ -10,7 +9,6 @@ namespace GameServerControl.Agent.Servers;
 
 public sealed class ServerStore
 {
-    private static readonly Regex IdPattern = new("^[a-z0-9][a-z0-9-]{0,63}$", RegexOptions.Compiled);
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -25,13 +23,16 @@ public sealed class ServerStore
     private readonly SecretProtector _protector;
     private readonly object _lock;
     private readonly PermanentDeletionJournal _deletionJournal;
+    private readonly ServerDiagnostics? _diagnostics;
     private readonly Dictionary<string, InstallationReservation> _installations = new(StringComparer.OrdinalIgnoreCase);
 
-    public ServerStore(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<ServerStore> logger)
+    public ServerStore(IConfiguration cfg, IHostEnvironment env, ServerRegistry registry, ILogger<ServerStore> logger,
+        ServerDiagnostics? diagnostics = null)
     {
         _registry = registry;
         _lock = registry.PersistenceGate;
         _logger = logger;
+        _diagnostics = diagnostics;
         var configured = cfg["Agent:ServersJsonPath"] ?? "servers.json";
         _path = Path.IsPathRooted(configured) ? configured : Path.Combine(env.ContentRootPath, configured);
         var dataDir = cfg["Agent:DataDir"] ?? env.ContentRootPath;
@@ -56,6 +57,8 @@ public sealed class ServerStore
             ValidatePortConflicts(normalized, list, excludeId: null);
             // A new server must never inherit an old deletion intent for the same ID.
             _deletionJournal.Clear(normalized.Id);
+            // Do not publish a new identity until any previous on-disk history is gone.
+            _diagnostics?.Remove(normalized.Id);
             list.Add(normalized);
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
@@ -71,7 +74,7 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            var idx = list.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            var idx = list.FindIndex(s => ServerIds.Equals(s.Id, id));
             if (idx < 0) throw new KeyNotFoundException(id);
             var current = list[idx];
             var normalized = Normalize(def with
@@ -107,7 +110,7 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            var idx = list.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            var idx = list.FindIndex(s => ServerIds.Equals(s.Id, id));
             if (idx < 0) throw new KeyNotFoundException(id);
             var updated = list[idx] with { BackupRetention = retention };
             list[idx] = updated;
@@ -124,7 +127,7 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            var index = list.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            var index = list.FindIndex(s => ServerIds.Equals(s.Id, id));
             if (index < 0) throw new KeyNotFoundException(id);
             var def = list[index];
             if ((onStart || onRestart) &&
@@ -143,7 +146,7 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            var index = list.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            var index = list.FindIndex(s => ServerIds.Equals(s.Id, id));
             if (index < 0) throw new KeyNotFoundException(id);
             var current = list[index];
             var url = disable ? null : string.IsNullOrWhiteSpace(webhook) ? current.DiscordWebhookUrl : webhook.Trim();
@@ -274,7 +277,7 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            var current = list.FirstOrDefault(x => string.Equals(x.Id, expected.Id, StringComparison.OrdinalIgnoreCase));
+            var current = list.FirstOrDefault(x => ServerIds.Equals(x.Id, expected.Id));
             var intent = PermanentDeletionIntent.Create(expected, root, backupCreated);
             if (current is null || !intent.Matches(current, current.GuestWorkingDir))
                 throw new InvalidOperationException("Server definition changed before permanent deletion.");
@@ -317,11 +320,13 @@ public sealed class ServerStore
         lock (_lock)
         {
             var list = LoadAll();
-            removedDef = list.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            removedDef = list.FirstOrDefault(s => ServerIds.Equals(s.Id, id));
             if (removedDef is null) return false;
             list.Remove(removedDef);
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
+            try { _diagnostics?.Remove(removedDef.Id); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not clear diagnostics for removed server {Id}", removedDef.Id); }
             try { _deletionJournal.Clear(removedDef.Id); }
             catch (Exception ex) { _logger.LogWarning(ex, "Could not clear completed deletion receipt for {Id}", removedDef.Id); }
         }
@@ -341,7 +346,7 @@ public sealed class ServerStore
 
     private static void Validate(ServerDef def)
     {
-        if (string.IsNullOrWhiteSpace(def.Id) || !IdPattern.IsMatch(def.Id))
+        if (!ServerIds.IsValid(def.Id))
             throw new ArgumentException("Id must be lowercase letters, digits, and hyphens (e.g. 'valheim-2').");
         if (string.IsNullOrWhiteSpace(def.Name))
             throw new ArgumentException("Name is required.");
@@ -432,7 +437,9 @@ public sealed class ServerStore
         if (!File.Exists(_path)) return new List<ServerDef>();
         var json = File.ReadAllText(_path);
         var doc = JsonSerializer.Deserialize<ServersFile>(json, JsonOpts);
-        return (doc?.Servers ?? Array.Empty<ServerDef>())
+        var stored = doc?.Servers ?? Array.Empty<ServerDef>();
+        ServerIds.ValidateRegistry(stored);
+        return stored
             .Select(s => Normalize(ServerSecretStorage.UnprotectFromStorage(s, _protector)))
             .ToList();
     }
