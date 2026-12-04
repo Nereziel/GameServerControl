@@ -203,38 +203,58 @@ if ($IsWindows) {
                 if (@(Get-LocalGroupMember -SID $users | Where-Object { $_.SID -eq $account.SID }).Count -eq 0) {
                     Add-LocalGroupMember -SID $users -Member $account
                 }
-                $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $password)
-                $probe = @'
-$ErrorActionPreference = 'Stop'
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 90 }
-foreach ($path in @('CONFIG1', 'CONFIG2')) {
-    try { [IO.File]::ReadAllText($path) | Out-Null; exit 11 }
-    catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { exit 21 } }
-    try { [IO.File]::AppendAllText($path, 'untrusted edit'); exit 12 }
-    catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { exit 22 } }
-}
-foreach ($path in @('BIN1', 'BIN2')) {
-    try { [IO.File]::AppendAllText($path, 'untrusted edit'); exit 13 }
-    catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { exit 23 } }
-}
-exit 0
-'@
-                $probe = $probe.Replace('CONFIG1', $configuration.Replace("'", "''")).Replace('CONFIG2', $newConfig.Replace("'", "''"))
-                $probe = $probe.Replace('BIN1', $binary.Replace("'", "''")).Replace('BIN2', $newBinary.Replace("'", "''"))
-                $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-                $launch = @{
-                    FilePath = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
-                    Credential = $credential
-                    WorkingDirectory = $env:SystemRoot
-                    ArgumentList = "-NoProfile -NonInteractive -EncodedCommand $encoded"
-                    PassThru = $true
+                # A hosted runner may not have an interactive desktop for
+                # CreateProcessWithLogonW. Use a real standard-account token
+                # and the OS access check on the impersonated thread instead.
+                Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
+public static class GscStandardAccountAclProbe
+{
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LogonUser(string name, string domain, IntPtr password,
+        int logonType, int provider, out SafeAccessTokenHandle token);
+
+    public static void Verify(string name, string domain, IntPtr password, string[] configs, string[] binaries)
+    {
+        if (!LogonUser(name, domain, password, 2, 0, out var token))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Standard-account logon failed.");
+        using (token)
+            WindowsIdentity.RunImpersonated(token, () =>
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                    throw new InvalidOperationException("Probe unexpectedly has Administrator rights.");
+                foreach (var path in configs)
+                {
+                    Denied(() => File.ReadAllText(path), "read configuration");
+                    Denied(() => File.AppendAllText(path, "untrusted edit"), "write configuration");
                 }
-                $child = Start-Process @launch
+                foreach (var path in binaries)
+                    Denied(() => File.AppendAllText(path, "untrusted edit"), "write executable");
+            });
+    }
+
+    private static void Denied(Action operation, string description)
+    {
+        try { operation(); }
+        catch (UnauthorizedAccessException) { return; }
+        throw new InvalidOperationException("Standard account could " + description);
+    }
+}
+'@
+                $passwordPtr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
                 try {
-                    if (-not $child.WaitForExit(60000)) { $child.Kill(); throw 'Standard-account ACL probe timed out.' }
-                    if ($child.ExitCode -ne 0) { throw "Standard-account ACL probe failed: $($child.ExitCode)" }
-                } finally { $child.Dispose() }
+                    [GscStandardAccountAclProbe]::Verify($name, $env:COMPUTERNAME, $passwordPtr,
+                        [string[]]@($configuration, $newConfig), [string[]]@($binary, $newBinary))
+                } finally {
+                    [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($passwordPtr)
+                }
                 Write-Host 'Real Windows standard-account read/write denial passed before and after upgrade.'
             }
             Write-Host 'Agent targeted ACL repair, stable existing ACLs and elevated configuration edit passed.'
