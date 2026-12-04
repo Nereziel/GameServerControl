@@ -518,3 +518,7 @@ MIT. See `LICENSE`.
 ### Permanent server deletion (optional)
 
 Removing a server registration keeps game files. To explicitly enable permanent file deletion, set `Agent:PermanentDeleteRoot` to a dedicated absolute parent directory containing game-server folders (for example `/srv/gameservers` on Linux). Restart the Agent after changing the setting. The server directory must be a strict child of this root; overlapping server folders, protected paths and symbolic links are rejected. Only Admin access is permitted. Keep independent backups and do not point this setting at a general system or data directory.
+
+### Interrupted permanent deletion
+
+An interrupted complete-delete operation leaves a recovery receipt. Retrying may finish metadata cleanup only when the exact original identity matches and the folder is verifiably absent. If the folder exists again, its identity changed, or absence cannot be verified, the API returns `delete_recovery_conflict` without deleting files. Editing the definition does not clear the receipt. Inspect the folder; use ordinary unregister (keep files) and register the recovered server explicitly if needed.

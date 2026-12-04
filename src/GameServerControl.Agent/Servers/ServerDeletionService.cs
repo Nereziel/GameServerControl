@@ -97,6 +97,11 @@ public sealed class ServerDeletionService
             recoverMetadataOnly = !Directory.Exists(deleteRoot) &&
                 receipt is not null && receipt.Matches(def, deleteRoot) &&
                 PermanentDeletionJournal.ConfirmedMissing(deleteRoot);
+            // A receipt is evidence of a possibly interrupted destructive
+            // operation, not authority to delete a directory that now exists.
+            // In particular, a restored/recreated folder may have new data.
+            if (receipt is not null && !recoverMetadataOnly)
+                return Fail("delete_recovery_conflict", "A previous permanent deletion is unresolved. The folder or server identity changed, or absence could not be verified. No files were deleted. Inspect the folder and use ordinary unregister (keep files) to resolve the old definition before registering it again.");
             if (!recoverMetadataOnly &&
                 (!TryValidateDeleteRoot(def, out _, out validationError) ||
                  !Directory.Exists(deleteRoot) || ContainsReparsePoint(deleteRoot)))

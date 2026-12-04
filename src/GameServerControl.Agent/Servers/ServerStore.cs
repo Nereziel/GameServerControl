@@ -89,10 +89,9 @@ public sealed class ServerStore
             Validate(preserveNotifications ? normalized with { DiscordWebhookUrl = null } : normalized);
             ValidateReservationConflict(normalized, null);
             ValidatePortConflicts(normalized, list, id);
-            // Explicit full edits supersede old deletion identity; dedicated settings do not.
-            var pending = _deletionJournal.Read(current.Id);
-            if (pending is not null && !pending.Matches(normalized, normalized.GuestWorkingDir))
-                _deletionJournal.Clear(current.Id);
+            // Editing a name or path must not silently erase the evidence of
+            // a possibly interrupted destructive operation. Only explicit
+            // unregister/completed deletion resolves this identity's receipt.
             list[idx] = normalized;
             SaveAll(list);
             if (!_registry.Reload()) throw new IOException("Server definitions were saved but could not be reloaded. Check the Agent log.");
@@ -292,10 +291,12 @@ public sealed class ServerStore
 
             // Includes final path, ancestor and reparse-point checks under the same
             // lock used by Add, Update and installation reservations.
+            var recorded = _deletionJournal.Read(expected.Id);
+            if (!recoverMetadataOnly && recorded is not null)
+                throw new InvalidOperationException("An unresolved permanent deletion exists. Refusing another recursive deletion.");
             verify();
             if (recoverMetadataOnly)
             {
-                var recorded = _deletionJournal.Read(expected.Id);
                 if (recorded is null || !recorded.Matches(current, root) ||
                     recorded.BackupCreated != backupCreated || !PermanentDeletionJournal.ConfirmedMissing(root))
                     throw new InvalidOperationException("Previous deletion cannot be safely resumed.");
