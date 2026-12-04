@@ -24,7 +24,7 @@ if ($parseErrors.Count -gt 0) {
 if ($helper.Contains('Invoke-Expression', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Generated updater helper must not execute remote script text with Invoke-Expression.'
 }
-foreach ($required in @('SHA256SUMS', 'Get-FileHash', '$env:GSC_VERSION = $tag', 'GameServerControl-Install-Windows.ps1')) {
+foreach ($required in @('SHA256SUMS', 'Get-FileHash', '$env:GSC_VERSION = $tag', 'GameServerControl-Install-Windows.ps1', 'Assert-TrustedUpdatePath -Path $PSCommandPath -File', '$tmpRoot = New-PrivateUpdateStaging')) {
     if (-not $helper.Contains($required, [StringComparison]::Ordinal)) {
         throw "Generated updater helper is missing required release-pinning behavior: $required"
     }
@@ -52,7 +52,7 @@ foreach ($required in @(
     'Get-FileHash',
     'if ($actual -ne $expected)',
     '$env:GSC_VERSION = $tag',
-    '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerPath'
+    '& $powerShell -NoProfile -ExecutionPolicy Bypass -File $installerPath'
 )) {
     if (-not $bootstrapSource.Contains($required, [StringComparison]::Ordinal)) {
         throw "Windows bootstrap is missing a required release-verification step: $required"
