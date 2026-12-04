@@ -148,7 +148,20 @@ function Assert-InstallerFailure([string]$Mode, [string]$ExpectedMessage) {
 }
 
 try {
-    New-Item -ItemType Directory -Path $scratch, $fixtureState, $fixtureGame -Force | Out-Null
+    # Use the same protected directory creation as the production installer.
+    $installerTokens = $null; $installerErrors = $null
+    $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installer,[ref]$installerTokens,[ref]$installerErrors)
+    if ($installerErrors.Count -ne 0) { throw 'Production installer has parse errors.' }
+    foreach ($functionName in @('Assert-TrustedUpdatePath','New-TrustedUpdateDirectory')) {
+        $definition = $installerAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+        },$true)
+        if ($null -eq $definition) { throw "Missing $functionName" }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    New-TrustedUpdateDirectory -Path $scratch
+    New-Item -ItemType Directory -Path $fixtureState, $fixtureGame -Force | Out-Null
     $stageAgent = Join-Path $scratch 'payload-agent'
     $stageRunner = Join-Path $scratch 'payload-runner'
     New-Item -ItemType Directory -Path $stageAgent, $stageRunner | Out-Null
@@ -198,6 +211,8 @@ try {
     $env:GSC_SILENT_UPDATE = '1'
     $env:GSC_FIXTURE_STEAM = Join-Path $scratch 'steamcmd.zip'
     Invoke-Install 'good'
+    $installedHelper = Join-Path $fixtureRoot 'Update-GameServerControl.ps1'
+    Assert-TrustedUpdatePath -Path $installedHelper -File
     $tokenResult = Invoke-AgentProbe '/api/tokens' $fixtureToken 'POST' '{"id":"installer-smoke","name":"Installer smoke","role":"Admin"}' | ConvertFrom-Json
     $fixtureManagedToken = $tokenResult.token
     if ([string]::IsNullOrWhiteSpace($fixtureManagedToken)) { throw 'No managed token was returned.' }

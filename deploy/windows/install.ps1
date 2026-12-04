@@ -113,6 +113,191 @@ function Assert-PreviousPayloadAbsent {
     throw "Unresolved previous payload exists at $($item.FullName). Inspect/recover it before retrying; it will not be deleted."
 }
 
+# Privileged scripts/payload roots must not be writable or replaceable by
+# ordinary accounts. Ancestors may permit creating other children (e.g.
+# ProgramData), but not deleting/replacing existing path components.
+function Assert-TrustedUpdatePath {
+    param([string]$Path, [switch]$File, [switch]$AncestorOnly)
+    if (-not [IO.Path]::IsPathRooted($Path)) { throw "Updater path must be absolute: $Path" }
+    $current = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetPathRoot($current) -notmatch '^[A-Za-z]:\\$') {
+        throw 'Updater requires a local drive path.'
+    }
+    $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $first = $true
+    $index = 0
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            ($first -and $File -and $item.PSIsContainer) -or
+            ((-not $first -or -not $File) -and -not $item.PSIsContainer)) {
+            throw "Updater path is not a plain file/directory: $current"
+        }
+        $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($raw.Owner.Value -notin $trusted -or $null -eq $raw.DiscretionaryAcl) {
+            throw "Updater path has an untrusted owner or unrestricted ACL: $current"
+        }
+        # GenericAll/GenericWrite, DELETE, WRITE_DAC, WRITE_OWNER,
+        # DELETE_CHILD, WRITE_ATTRIBUTES, WRITE_EA; also ADD_FILE/ADD_SUBDIRECTORY
+        # on the helper and direct installation directory.
+        $mask = if (-not $AncestorOnly -and ($index -eq 0 -or ($File -and $index -eq 1))) { 0x500D0156 } else { 0x500D0150 }
+        foreach ($ace in $raw.DiscretionaryAcl) {
+            if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+                $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
+                throw "Updater path has an unsupported ACL entry: $current"
+            }
+            if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+                $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
+                throw "Updater path can be modified or replaced by an untrusted account: $current"
+            }
+        }
+        $parent = [IO.Directory]::GetParent($current)
+        $current = if ($null -eq $parent) { $null } else { $parent.FullName }
+        $first = $false
+        $index++
+    }
+}
+
+# Create directories with the final protected DACL atomically, before any
+# privileged bytes are downloaded/extracted. Never reuse an existing path.
+function New-TrustedUpdateDirectory {
+    param([string]$Path, [switch]$PublicRead, [switch]$InheritPublicRead)
+    $parent = [IO.Directory]::GetParent([IO.Path]::GetFullPath($Path))
+    if ($null -eq $parent) { throw 'Refusing to create a volume root.' }
+    Assert-TrustedUpdatePath -Path $parent.FullName -AncestorOnly
+    if (Test-Path -LiteralPath $Path) { throw "Directory already exists: $Path" }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl.SetOwner($admins)
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($sid in @($admins,$system)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ($PublicRead -or $InheritPublicRead) {
+        $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+        $readInheritance = if ($InheritPublicRead) { $inherit } else { [Security.AccessControl.InheritanceFlags]::None }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $users, [Security.AccessControl.FileSystemRights]::ReadAndExecute, $readInheritance,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $directory.Create($acl)
+    } else {
+        [IO.FileSystemAclExtensions]::Create($directory, $acl)
+    }
+    Assert-TrustedUpdatePath -Path $Path
+}
+
+function New-PrivateUpdateStaging {
+    $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    if ([string]::IsNullOrWhiteSpace($parent)) { throw 'Cannot resolve the system ProgramData directory.' }
+    $path = Join-Path $parent ('gsc-verified-update-' + [Guid]::NewGuid().ToString('N'))
+    New-TrustedUpdateDirectory -Path $path
+    return $path
+}
+
+# Repair only the installation root's effective permissions if needed.
+# Preserve pre-existing child inheritance as inherit-only ACEs. No recursive
+# changes to game or backup directories; ordinary accounts retain root read.
+function Initialize-UpdateInstallRoot {
+    param([string]$Path)
+    $parent = [IO.Directory]::GetParent([IO.Path]::GetFullPath($Path))
+    if ($null -eq $parent) { throw 'Refusing to use a volume root as install root.' }
+    Assert-TrustedUpdatePath -Path $parent.FullName -AncestorOnly
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-TrustedUpdateDirectory -Path $Path -PublicRead
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Install root must be a plain local directory.'
+    }
+    try { Assert-TrustedUpdatePath -Path $Path; return } catch { }
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+    $trusted = @($admins.Value,$system.Value,'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $acl.SetAccessRuleProtection($true, $true)
+    $acl.SetOwner($admins)
+    foreach ($rule in @($acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]))) {
+        if ($rule.IdentityReference.Value -in $trusted -or
+            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0 -or
+            ([long]$rule.FileSystemRights -band 0x500D0156) -eq 0) { continue }
+        $acl.RemoveAccessRuleSpecific($rule)
+        if ($rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None) {
+            $propagation = $rule.PropagationFlags -bor [Security.AccessControl.PropagationFlags]::InheritOnly
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $rule.IdentityReference,$rule.FileSystemRights,$rule.InheritanceFlags,$propagation,$rule.AccessControlType))
+        }
+    }
+    foreach ($sid in @($admins,$system)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $users,[Security.AccessControl.FileSystemRights]::ReadAndExecute,[Security.AccessControl.AccessControlType]::Allow))
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    Assert-TrustedUpdatePath -Path $Path
+    Write-Host '    -- Repaired unsafe effective permissions on the install root only.'
+}
+
+function Write-TrustedUpdateHelper {
+    param([string]$Path, [string]$Content)
+    $parent = [IO.Directory]::GetParent([IO.Path]::GetFullPath($Path))
+    Assert-TrustedUpdatePath -Path $parent.FullName
+    $temp = Join-Path $parent.FullName ('.updater-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+    $acl.SetOwner($admins)
+    foreach ($sid in @($admins,$system)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $users,[Security.AccessControl.FileSystemRights]::ReadAndExecute,[Security.AccessControl.AccessControlType]::Allow))
+    try {
+        # Create with the protected DACL, not a writable inherited file that
+        # is fixed only after opening/writing it.
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $stream = [IO.FileStream]::new($temp,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,
+                [IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
+        } else {
+            $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($temp),
+                [IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,
+                [IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
+        }
+        try {
+            $writer = [IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($true))
+            try { $writer.Write($Content) } finally { $writer.Dispose() }
+        } finally { $stream.Dispose() }
+        Assert-TrustedUpdatePath -Path $temp -File
+        try { $existing = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { $existing = $null }
+        if ($null -ne $existing) {
+            if ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'Refusing to overwrite an updater reparse point or directory.'
+            }
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+        # Same-directory rename retains the new protected DACL. Do not edit
+        # the previous file in place or preserve its potentially unsafe ACL.
+        [IO.File]::Move($temp,$Path)
+        Assert-TrustedUpdatePath -Path $Path -File
+    } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } }
+}
+
 function Set-AgentDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     # The caller expects an existing payload. Do not treat access denied as absence.
@@ -406,13 +591,12 @@ $checksumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | S
 if (-not $checksumAsset) { throw 'Release asset not found: SHA256SUMS' }
 $installTray = (-not $silentUpdate) -and ($null -ne $trayAsset)
 
+Initialize-UpdateInstallRoot -Path $installRt
 Assert-PreviousPayloadAbsent -Path $previousAgentDir
 Assert-PreviousPayloadAbsent -Path $previousRunnerDir
 
 Write-Step 'Downloading and verifying Agent + Web UI'
-$tmpRoot = Join-Path $env:ProgramData ('gsc-install-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmpRoot -ErrorAction Stop | Out-Null
-Set-AgentDirectoryAcl -Path $tmpRoot
+$tmpRoot = New-PrivateUpdateStaging
 $checksumsPath = Join-Path $tmpRoot 'SHA256SUMS'
 Invoke-WebRequest -Uri $checksumAsset.browser_download_url -OutFile $checksumsPath
 
@@ -477,7 +661,7 @@ if (Test-Path $agentDir) {
     $hadPreviousAgent = $true
 }
 $agentSwapStarted = $true
-New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+New-TrustedUpdateDirectory -Path $agentDir
 Set-AgentDirectoryAcl -Path $agentDir
 Expand-Archive -Path $agentZip -DestinationPath $agentDir -Force
 if ($hadPreviousAgent) {
@@ -507,7 +691,7 @@ if (Test-Path $runnerDir) {
     $hadPreviousRunner = $true
 }
 $runnerSwapStarted = $true
-New-Item -ItemType Directory -Force -Path $runnerDir | Out-Null
+New-TrustedUpdateDirectory -Path $runnerDir
 Set-RunnerDirectoryAcl -Path $runnerDir
 Expand-Archive -Path $runnerZip -DestinationPath $runnerDir -Force
 Set-RunnerDirectoryAcl -Path $runnerDir
@@ -529,7 +713,7 @@ if ($installTray) {
     Get-Process -Name 'GameServerControl.Tray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
     if (Test-Path $trayDir) { Remove-Item $trayDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $trayDir | Out-Null
+    New-TrustedUpdateDirectory -Path $trayDir -InheritPublicRead
     Expand-Archive -Path $trayZip -DestinationPath $trayDir -Force
     if (-not (Test-Path $trayExe)) { throw "Tray executable missing after extraction: $trayExe" }
     Write-Ok "Tray helper: $trayExe"
@@ -590,6 +774,98 @@ $updateHelper = Join-Path $installRt 'Update-GameServerControl.ps1'
 $updateHelperContent = @'
 param([switch]$Silent, [switch]$FromTray, [switch]$ElevatedChild, [string]$Tag)
 $ErrorActionPreference = 'Stop'
+# Privileged scripts/payload roots must not be writable or replaceable by
+# ordinary accounts. Ancestors may permit creating other children (e.g.
+# ProgramData), but not deleting/replacing existing path components.
+function Assert-TrustedUpdatePath {
+    param([string]$Path, [switch]$File, [switch]$AncestorOnly)
+    if (-not [IO.Path]::IsPathRooted($Path)) { throw "Updater path must be absolute: $Path" }
+    $current = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetPathRoot($current) -notmatch '^[A-Za-z]:\\$') {
+        throw 'Updater requires a local drive path.'
+    }
+    $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $first = $true
+    $index = 0
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            ($first -and $File -and $item.PSIsContainer) -or
+            ((-not $first -or -not $File) -and -not $item.PSIsContainer)) {
+            throw "Updater path is not a plain file/directory: $current"
+        }
+        $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($raw.Owner.Value -notin $trusted -or $null -eq $raw.DiscretionaryAcl) {
+            throw "Updater path has an untrusted owner or unrestricted ACL: $current"
+        }
+        # GenericAll/GenericWrite, DELETE, WRITE_DAC, WRITE_OWNER,
+        # DELETE_CHILD, WRITE_ATTRIBUTES, WRITE_EA; also ADD_FILE/ADD_SUBDIRECTORY
+        # on the helper and direct installation directory.
+        $mask = if (-not $AncestorOnly -and ($index -eq 0 -or ($File -and $index -eq 1))) { 0x500D0156 } else { 0x500D0150 }
+        foreach ($ace in $raw.DiscretionaryAcl) {
+            if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+                $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
+                throw "Updater path has an unsupported ACL entry: $current"
+            }
+            if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+                $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
+                throw "Updater path can be modified or replaced by an untrusted account: $current"
+            }
+        }
+        $parent = [IO.Directory]::GetParent($current)
+        $current = if ($null -eq $parent) { $null } else { $parent.FullName }
+        $first = $false
+        $index++
+    }
+}
+
+# Create directories with the final protected DACL atomically, before any
+# privileged bytes are downloaded/extracted. Never reuse an existing path.
+function New-TrustedUpdateDirectory {
+    param([string]$Path, [switch]$PublicRead, [switch]$InheritPublicRead)
+    $parent = [IO.Directory]::GetParent([IO.Path]::GetFullPath($Path))
+    if ($null -eq $parent) { throw 'Refusing to create a volume root.' }
+    Assert-TrustedUpdatePath -Path $parent.FullName -AncestorOnly
+    if (Test-Path -LiteralPath $Path) { throw "Directory already exists: $Path" }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl.SetOwner($admins)
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($sid in @($admins,$system)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ($PublicRead -or $InheritPublicRead) {
+        $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+        $readInheritance = if ($InheritPublicRead) { $inherit } else { [Security.AccessControl.InheritanceFlags]::None }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $users, [Security.AccessControl.FileSystemRights]::ReadAndExecute, $readInheritance,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $directory.Create($acl)
+    } else {
+        [IO.FileSystemAclExtensions]::Create($directory, $acl)
+    }
+    Assert-TrustedUpdatePath -Path $Path
+}
+
+function New-PrivateUpdateStaging {
+    $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    if ([string]::IsNullOrWhiteSpace($parent)) { throw 'Cannot resolve the system ProgramData directory.' }
+    $path = Join-Path $parent ('gsc-verified-update-' + [Guid]::NewGuid().ToString('N'))
+    New-TrustedUpdateDirectory -Path $path
+    return $path
+}
+
+Assert-TrustedUpdatePath -Path $PSCommandPath -File
+$powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 # Pass the pinned release across the UAC elevation boundary, not just
 # through environment variables that ShellExecute may not preserve.
 $requestedTag = if ($Tag) { $Tag } else { $env:GSC_VERSION }
@@ -603,8 +879,9 @@ $isElevated = ([Security.Principal.WindowsPrincipal] [Security.Principal.Windows
 function Start-TrayAgain {
     $trayExe = Join-Path (Split-Path $PSCommandPath -Parent) 'Tray\GameServerControl.Tray.exe'
     if (Test-Path $trayExe) {
+        Assert-TrustedUpdatePath -Path $trayExe -File
         Start-Sleep -Milliseconds 500
-        Start-Process -FilePath $trayExe -ArgumentList '--url', 'http://localhost:5099/'
+        Start-Process -FilePath $trayExe -WorkingDirectory ([Environment]::SystemDirectory) -ArgumentList '--url', 'http://localhost:5099/'
     }
 }
 
@@ -635,7 +912,7 @@ if (-not $isElevated) {
     if ($requestedTag) { $flags += '-Tag'; $flags += $requestedTag }
     $flagText = $flags -join ' '
     try {
-        $p = Start-Process powershell.exe -Verb RunAs -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $flagText"
+        $p = Start-Process -FilePath $powerShell -WorkingDirectory ([Environment]::SystemDirectory) -Verb RunAs -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $flagText"
     } catch {
         if ($FromTray) {
             Start-TrayAgain
@@ -686,8 +963,7 @@ $checksumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | S
 if (-not $installerAsset) { throw 'Release asset not found: GameServerControl-Install-Windows.ps1' }
 if (-not $checksumAsset) { throw 'Release asset not found: SHA256SUMS' }
 
-$tmpRoot = Join-Path $env:TEMP "gsc-update-$(Get-Random -Maximum 99999)"
-New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+$tmpRoot = New-PrivateUpdateStaging
 try {
     $installerPath = Join-Path $tmpRoot 'GameServerControl-Install-Windows.ps1'
     $manifestPath = Join-Path $tmpRoot 'SHA256SUMS'
@@ -701,7 +977,7 @@ try {
     if (-not $env:GSC_INSTALL) { $env:GSC_INSTALL = $installRoot }
 
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$installerPath`"")
-    $installerProcess = Start-Process powershell.exe -PassThru -Wait -ArgumentList ($arguments -join ' ')
+    $installerProcess = Start-Process -FilePath $powerShell -WorkingDirectory ([Environment]::SystemDirectory) -PassThru -Wait -ArgumentList ($arguments -join ' ')
     if ($installerProcess.ExitCode -ne 0) { throw "Verified release installer exited with code $($installerProcess.ExitCode)." }
 } finally {
     Remove-Item $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -714,7 +990,7 @@ if ($FromTray -and -not $ElevatedChild) {
     Start-TrayAgain
 }
 '@
-Set-Content -LiteralPath $updateHelper -Value $updateHelperContent -Encoding UTF8
+Write-TrustedUpdateHelper -Path $updateHelper -Content $updateHelperContent
 Write-Ok "Updater helper: $updateHelper"
 
 $expectedVersion = if ($tag.StartsWith('v', [StringComparison]::OrdinalIgnoreCase)) { $tag.Substring(1) } else { $tag }

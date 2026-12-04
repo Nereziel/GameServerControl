@@ -131,3 +131,5 @@ Optional marketplace/provider keys such as the CurseForge API key are kept serve
 ## Reporting security issues
 
 Do not open a public issue for an exploitable vulnerability. Use GitHub's private security-advisory mechanism for the repository or contact the maintainer privately.
+
+The Windows updater refuses a helper with unsafe ownership, writable/replacement permissions, a reparse point, or an unsafe ancestor. The installer repairs only unsafe effective permissions on the installation root, retaining pre-existing child inheritance, and writes a new protected helper rather than editing the old file in place. The helper is readable by ordinary authenticated users for UAC, but not writable. Verified installer downloads are staged in an atomically created restricted ProgramData directory (not user TEMP); Agent and Tray use an absolute system PowerShell executable. Existing unsafe ancestors are not silently re-ACL'd; run a verified installer manually after checking the install path. This does not attest that previously installed binaries were never tampered with.
