@@ -151,6 +151,24 @@ function Initialize-ServiceFixture {
     }
 }
 
+function Write-LinuxServiceDiagnostics([string]$Phase, [string]$Version) {
+    # Only disposable CI services using synthetic credentials reach this path.
+    # Do not dump configuration files, token state or raw HTTP bodies.
+    Write-Host "Service diagnostics for $Phase (expected version $Version):"
+    & systemctl show $unitName --property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts,WorkingDirectory
+    & stat -c '%a %U:%G %n' -- $active (Join-Path $active $executable) (Join-Path $active 'appsettings.json') (Join-Path $active 'secret-protection.key') (Join-Path $active '.update-health-token')
+    try {
+        $health = Invoke-Probe '/api/health' $healthToken
+        Write-Host "Health HTTP $($health.Status); version=$($health.Headers['X-GameServerControl-Version']); PID=$($health.Headers['X-GameServerControl-Pid'])"
+    } catch { Write-Host 'No HTTP response from the fixture.' }
+    $journal = (& journalctl -u $unitName -n 100 --no-pager -o cat 2>&1 | Out-String)
+    foreach ($secret in @($bootstrap, $healthToken, $managed)) {
+        if (-not [string]::IsNullOrWhiteSpace($secret)) { $journal = $journal.Replace($secret, '[redacted]') }
+    }
+    $journal = [regex]::Replace($journal, 'enc:v1:[A-Za-z0-9:+/=_-]+', '[redacted-envelope]')
+    Write-Host $journal
+}
+
 function Get-ServiceFixturePid {
     if ($IsWindows) {
         return [int](Get-CimInstance Win32_Service -Filter "Name='$svcName'").ProcessId
@@ -235,9 +253,17 @@ function Start-Agent([string]$Directory, [string]$Phase, [string]$Version = $Exp
             Invoke-NativeChecked chown @('-R', "$($serviceUser):$serviceUser", '--', $active)
             Invoke-NativeChecked chmod @('700', '--', $active)
             Invoke-NativeChecked chmod @('600', '--', (Join-Path $active '.update-health-token'))
-            Invoke-NativeChecked systemctl @('start', $unitName)
+            # Like the release installer, reload the unit after replacing the
+            # payload at its stable path, and fail if systemd rejects startup.
+            Invoke-NativeChecked systemctl @('daemon-reload')
+            try { Invoke-NativeChecked systemctl @('start', $unitName) }
+            catch {
+                Write-LinuxServiceDiagnostics $Phase $Version
+                throw
+            }
         }
         if (-not (Invoke-InstallerHealthGate $Version)) {
+            if (-not $IsWindows -and $Phase -ne 'rejected') { Write-LinuxServiceDiagnostics $Phase $Version }
             throw "Packaged Agent health/version/process identity did not match in $Phase (installer service gate)."
         }
         $servicePid = Get-ServiceFixturePid
