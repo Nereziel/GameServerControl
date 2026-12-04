@@ -42,6 +42,13 @@ $fromTray = -not [string]::IsNullOrWhiteSpace($env:GSC_FROM_TRAY)
 $hadPreviousAgent = $false
 $hadPreviousRunner = $false
 $runningRunnerServiceNames = @()
+$agentWasRunning = $false
+$servicesTouched = $false
+$agentSwapStarted = $false
+$runnerSwapStarted = $false
+$serviceConfigChanged = $false
+$previousService = $null
+$updateHealthTokenPath = $null
 
 function Write-Step($msg) { Write-Host ''; Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "    OK: $msg" -ForegroundColor Green }
@@ -77,6 +84,32 @@ function Assert-ReleaseAssetHash {
     if ($actual -ne $expected) {
         throw "SHA-256 verification failed for $AssetName. Expected $expected but downloaded $actual."
     }
+}
+
+# Preserve the failed candidate and restore the old directory using exact
+# same-volume renames. Never delete a possibly useful previous payload.
+function Restore-PreviousPayload {
+    param([string]$Current, [string]$Previous, [string]$Failed)
+    $old = Get-Item -LiteralPath $Previous -Force -ErrorAction Stop
+    if (-not $old.PSIsContainer -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Invalid previous payload: $Previous"
+    }
+    if (Test-Path -LiteralPath $Failed) { throw "Failed-payload destination already exists: $Failed" }
+    $item = Get-Item -LiteralPath $Current -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Invalid replacement payload: $Current"
+        }
+        [IO.Directory]::Move($Current, $Failed)
+    }
+    [IO.Directory]::Move($Previous, $Current)
+}
+
+function Assert-PreviousPayloadAbsent {
+    param([string]$Path)
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    throw "Unresolved previous payload exists at $($item.FullName). Inspect/recover it before retrying; it will not be deleted."
 }
 
 function Set-AgentDirectoryAcl {
@@ -363,6 +396,9 @@ $checksumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | S
 if (-not $checksumAsset) { throw 'Release asset not found: SHA256SUMS' }
 $installTray = (-not $silentUpdate) -and ($null -ne $trayAsset)
 
+Assert-PreviousPayloadAbsent -Path $previousAgentDir
+Assert-PreviousPayloadAbsent -Path $previousRunnerDir
+
 Write-Step 'Downloading and verifying Agent + Web UI'
 $tmpRoot = Join-Path $env:TEMP "gsc-install-$(Get-Random -Maximum 99999)"
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
@@ -390,16 +426,22 @@ if ($installTray) {
     Write-Skip 'Silent Agent update: keeping the currently running tray helper untouched.'
 }
 
+# The entire stopped-service replacement is one rollback boundary, including
+# extraction, secret copying, ACL repair, service registration and health.
+try {
 $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -eq 'Running') {
+$previousService = Get-CimInstance Win32_Service -Filter "Name='$svcName'" -ErrorAction Stop
+$agentWasRunning = $null -ne $svc -and $svc.Status -eq 'Running'
+$runnerServices = @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)
+$runningRunnerServiceNames = @($runnerServices | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
+$servicesTouched = $true
+if ($agentWasRunning) {
     Write-Step "Stopping existing $svcName service"
     Stop-Service -Name $svcName -Force
     $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
     Write-Ok 'Stopped.'
 }
 
-$runnerServices = @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)
-$runningRunnerServiceNames = @($runnerServices | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
 if ($runningRunnerServiceNames.Count -gt 0) {
     Write-Step 'Stopping existing per-server Runner services'
     foreach ($runnerServiceName in $runningRunnerServiceNames) {
@@ -417,11 +459,12 @@ if (Test-Path -LiteralPath $agentDir) {
 
 Write-Step "Installing Agent to $agentDir"
 # Rollback previous Agent payload: keep the complete old directory until the replacement service is healthy.
-if (Test-Path $previousAgentDir) { Remove-Item $previousAgentDir -Recurse -Force }
+Assert-PreviousPayloadAbsent -Path $previousAgentDir
 if (Test-Path $agentDir) {
     Move-Item -LiteralPath $agentDir -Destination $previousAgentDir
     $hadPreviousAgent = $true
 }
+$agentSwapStarted = $true
 New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
 Set-AgentDirectoryAcl -Path $agentDir
 Expand-Archive -Path $agentZip -DestinationPath $agentDir -Force
@@ -445,12 +488,13 @@ if (-not (Test-Path $svcExePath)) { throw "Agent executable missing after extrac
 Write-Ok 'Agent unpacked.'
 
 Write-Step "Installing low-privilege Runner to $runnerDir"
-if (Test-Path $previousRunnerDir) { Remove-Item $previousRunnerDir -Recurse -Force }
+Assert-PreviousPayloadAbsent -Path $previousRunnerDir
 if (Test-Path $runnerDir) {
     Set-RunnerDirectoryAcl -Path $runnerDir
     Move-Item -LiteralPath $runnerDir -Destination $previousRunnerDir
     $hadPreviousRunner = $true
 }
+$runnerSwapStarted = $true
 New-Item -ItemType Directory -Force -Path $runnerDir | Out-Null
 Set-RunnerDirectoryAcl -Path $runnerDir
 Expand-Archive -Path $runnerZip -DestinationPath $runnerDir -Force
@@ -514,6 +558,7 @@ function Invoke-Sc {
 $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Step "Refreshing $svcName service"
+    $serviceConfigChanged = $true
     Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', "`"$svcExePath`"", 'start=', 'auto') -Label 'sc.exe config' | Out-Null
 } else {
     Write-Step "Registering $svcName Windows service"
@@ -672,7 +717,8 @@ try {
 } catch { Write-Warn2 "Service start did not reach Running before health verification: $($_.Exception.Message)" }
 
 $healthPassed = Test-AgentUpdateHealth -Url $healthUrl -Token $updateHealthToken -ExpectedVersion $expectedVersion -TimeoutSeconds 30 -RequiredConsecutiveSuccesses 3
-Remove-Item -LiteralPath $updateHealthTokenPath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $updateHealthTokenPath -Force -ErrorAction Stop
+$updateHealthTokenPath = $null
 $updateHealthToken = $null
 
 $runnerRestartPassed = $true
@@ -692,40 +738,69 @@ if ($healthPassed -and $runningRunnerServiceNames.Count -gt 0) {
 }
 
 if (-not $healthPassed -or -not $runnerRestartPassed) {
-    if ($hadPreviousAgent -and (Test-Path $previousAgentDir)) {
-        Write-Warn2 'New Agent/Runner update failed health or Runner restart verification. Rolling back both payloads.'
-        Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-        foreach ($runnerService in @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)) {
-            Stop-Service -Name $runnerService.Name -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path $agentDir) { Remove-Item $agentDir -Recurse -Force }
-        Move-Item -LiteralPath $previousAgentDir -Destination $agentDir
-
-        if (Test-Path $runnerDir) { Remove-Item $runnerDir -Recurse -Force }
-        if ($hadPreviousRunner -and (Test-Path $previousRunnerDir)) {
-            Move-Item -LiteralPath $previousRunnerDir -Destination $runnerDir
-            Set-RunnerDirectoryAcl -Path $runnerDir
-        }
-
-        try {
-            Start-Service -Name $svcName
-            (Get-Service -Name $svcName).WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
-            if ($hadPreviousRunner) {
-                foreach ($runnerServiceName in $runningRunnerServiceNames) {
-                    Start-Service -Name $runnerServiceName -ErrorAction SilentlyContinue
+    throw 'New Agent/Runner update failed health or Runner restart verification.'
+}
+} catch {
+    $failure = $_
+    try {
+        # Stop any replacement service before moving its payload. If a stop
+        # fails, keep both directories intact for manual recovery.
+        if ($agentSwapStarted -or $runnerSwapStarted) {
+            $agentService = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+            if ($agentService -and $agentService.Status -ne 'Stopped') {
+                Stop-Service -Name $svcName -Force -ErrorAction Stop
+                $agentService.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+            }
+            foreach ($runnerService in @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)) {
+                if ($runnerService.Status -ne 'Stopped') {
+                    Stop-Service -Name $runnerService.Name -Force -ErrorAction Stop
+                    $runnerService.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
                 }
             }
-            Write-Ok 'Previous Agent + Runner payloads restored; services were restarted where applicable.'
-        } catch {
-            throw "New Agent/Runner update failed and rollback could not restart the previous service set: $($_.Exception.Message)"
         }
-        throw 'New Agent/Runner update failed verification. Previous payloads were restored.'
+        if ($updateHealthTokenPath) {
+            Remove-Item -LiteralPath $updateHealthTokenPath -Force -ErrorAction SilentlyContinue
+            $updateHealthTokenPath = $null
+        }
+        $suffix = '.failed-' + [Guid]::NewGuid().ToString('N')
+        if ($hadPreviousAgent) {
+            Restore-PreviousPayload -Current $agentDir -Previous $previousAgentDir -Failed ($agentDir + $suffix)
+            Write-Ok 'Previous Agent payload restored.'
+        }
+        if ($hadPreviousRunner) {
+            Restore-PreviousPayload -Current $runnerDir -Previous $previousRunnerDir -Failed ($runnerDir + $suffix)
+            Set-RunnerDirectoryAcl -Path $runnerDir
+            Write-Ok 'Previous Runner payload restored.'
+        }
+        if ($serviceConfigChanged -and $null -ne $previousService) {
+            $oldStart = switch ($previousService.StartMode) {
+                'Auto' { 'auto' }
+                'Manual' { 'demand' }
+                'Disabled' { 'disabled' }
+                default { throw "Unexpected prior Agent startup mode: $($previousService.StartMode)" }
+            }
+            Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', $previousService.PathName, 'start=', $oldStart) -Label 'restore previous service registration' | Out-Null
+        }
+        if ($servicesTouched) {
+            if ($agentWasRunning) {
+                Start-Service -Name $svcName -ErrorAction Stop
+                (Get-Service -Name $svcName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            }
+            foreach ($runnerServiceName in $runningRunnerServiceNames) {
+                Start-Service -Name $runnerServiceName -ErrorAction Stop
+                (Get-Service -Name $runnerServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            }
+        }
+        Write-Warn2 'Update did not commit. Previous payloads were restored where available; failed replacements are retained. Verify restored service health separately.'
+    } catch {
+        throw "Update failed: $($failure.Exception.Message). Automatic rollback also failed: $($_.Exception.Message). Inspect Agent/Runner, .previous and .failed-* paths before retrying."
     }
-    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-    foreach ($runnerService in @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)) {
-        Stop-Service -Name $runnerService.Name -Force -ErrorAction SilentlyContinue
+    throw "Update failed: $($failure.Exception.Message)"
+} finally {
+    if ($updateHealthTokenPath) {
+        Remove-Item -LiteralPath $updateHealthTokenPath -Force -ErrorAction SilentlyContinue
     }
-    throw 'New Agent/Runner update failed verification. Inspect the Application Event Log or run the Agent EXE directly.'
+    Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Ok "Authenticated health/version gate passed for $expectedVersion with a stable process."
