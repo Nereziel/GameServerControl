@@ -340,6 +340,22 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 else
     skip "Already exists."
 fi
+# The shipped hardened unit requires these paths to exist. Create only
+# missing defaults; do not recursively reset ownership of installed games
+# or backups on upgrades.
+step "Preparing default game and backup roots"
+if [[ ! -e /var/lib/gameservercontrol ]]; then
+    install -d -m 755 -- /var/lib/gameservercontrol
+fi
+for managed_root in /srv/gameservers /var/lib/gameservercontrol/backups; do
+    if [[ ! -e "$managed_root" ]]; then
+        install -d -m 750 -o "$SERVICE_USER" -g "$(id -gn "$SERVICE_USER")" -- "$managed_root"
+    fi
+    [[ -d "$managed_root" ]] || fail "Managed root is not a directory: $managed_root"
+    runuser -u "$SERVICE_USER" -- test -w "$managed_root" ||
+        fail "Service account cannot write $managed_root. Existing ownership was not changed."
+done
+
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 for f in appsettings.json servers.json tokens.json public-relay.json managed-hosts.json managed-hosts.json.bak secret-protection.key; do

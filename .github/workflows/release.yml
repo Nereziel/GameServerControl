@@ -315,6 +315,11 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120 -AsService
           if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }
 
+      - name: Exercise complete Linux release installer and failure recovery
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash scripts/test-linux-full-installer.sh publish/Agent-linux "$EXPECTED_VERSION"
+
       - name: Stage deploy artifacts
         run: |
           cp deploy/linux/gameservercontrol-agent.service publish/Agent-linux/
