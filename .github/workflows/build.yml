@@ -97,6 +97,14 @@ jobs:
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
 
+      - name: Exercise complete Windows installer and Runner rollback
+        shell: pwsh
+        run: |
+          $version = (node scripts/version.mjs current | Out-String).Trim()
+          dotnet publish src/GameServerControl.Runner -c Release -r win-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Runner-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Runner package build failed.' }
+          ./scripts/test-windows-full-installer.ps1 -AgentPackage publish/Agent-smoke -RunnerPackage publish/Runner-smoke -ExpectedVersion $version
+
   linux-build:
     name: Linux agent + web UI + relay
     runs-on: ubuntu-24.04

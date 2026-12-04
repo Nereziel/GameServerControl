@@ -245,6 +245,10 @@ jobs:
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120 -AsService
 
+      - name: Exercise complete Windows installer and Runner rollback
+        shell: pwsh
+        run: ./scripts/test-windows-full-installer.ps1 -AgentPackage publish/Agent-windows -RunnerPackage publish/Runner-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+
       - name: Zip Windows packages
         shell: pwsh
         run: |
