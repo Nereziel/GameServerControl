@@ -216,6 +216,8 @@ try {
     }
     & icacls.exe $fixtureState /grant ($runnerAccount + ':(OI)(CI)(R)') /T /C | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Runner manifest ACL grant failed.' }
+    & icacls.exe $manifestPath /grant ($runnerAccount + ':(R)') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Runner manifest file read grant failed.' }
     Start-Service -Name $runnerServiceName
     $revision = Assert-Services
     Set-Service -Name $agentServiceName -StartupType Manual
