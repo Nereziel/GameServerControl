@@ -79,3 +79,31 @@ for installer in deploy/linux/install-from-release.sh deploy/linux/install.sh; d
     fi
     echo "$installer: upgrade state preserved, stale payload excluded and symlink rejected"
 done
+
+# Exercise the exact production rollback directory transaction without touching
+# systemd, production paths or actual credentials.
+awk '/^restore_previous_agent_payload\(\) \{$/ { active=1 } active { print; if ($0 == "}") exit }' \
+    "$root/deploy/linux/install-from-release.sh" > "$scratch/rollback-function.sh"
+source "$scratch/rollback-function.sh"
+active="$scratch/active"
+previous="$scratch/previous"
+failed="$scratch/failed"
+mkdir -p "$active" "$previous"
+printf old > "$previous/appsettings.json"
+printf incomplete > "$active/appsettings.json"
+mkdir "$failed"
+if restore_previous_agent_payload "$active" "$previous" "$failed"; then
+    echo 'Rollback overwrote an occupied failed-payload path.' >&2; exit 1
+fi
+[[ "$(cat "$previous/appsettings.json")" == old ]]
+[[ "$(cat "$active/appsettings.json")" == incomplete ]]
+rmdir "$failed"
+restore_previous_agent_payload "$active" "$previous" "$failed"
+[[ "$(cat "$active/appsettings.json")" == old ]]
+[[ "$(cat "$failed/appsettings.json")" == incomplete ]]
+[[ ! -e "$previous" ]]
+if restore_previous_agent_payload "$active" "$previous" "$scratch/another-failed"; then
+    echo 'Rollback accepted a missing previous payload.' >&2; exit 1
+fi
+[[ "$(cat "$active/appsettings.json")" == old ]]
+echo 'Production Linux rollback directory transaction passed.'

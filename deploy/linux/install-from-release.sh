@@ -20,6 +20,13 @@ SERVICE_USER="${GSC_USER:-gsc}"
 VERSION="${GSC_VERSION:-}"
 UNIT_NAME="gameservercontrol-agent.service"
 HAD_PREVIOUS=0
+WAS_RUNNING=0
+STOP_REQUESTED=0
+UNIT_REPLACED=0
+HAD_LOCAL_UNIT=0
+START_ATTEMPTED=0
+INSTALL_COMMITTED=0
+UNIT_TARGET="/etc/systemd/system/$UNIT_NAME"
 UPDATE_HEALTH_TOKEN_FILE="$INSTALL_DIR/.update-health-token"
 UPDATE_HEALTH_TOKEN=""
 
@@ -89,11 +96,65 @@ preserve_agent_state() {
     return 0
 }
 
+# Restore an old payload without recursively deleting a partially installed one.
+# Both directory moves are on the same filesystem and fail if the target exists.
+restore_previous_agent_payload() {
+    local current="$1" previous="$2" failed="$3"
+    [[ -d "$previous" && ! -L "$previous" && ! -e "$failed" && ! -L "$failed" ]] || return 1
+    if [[ -e "$current" || -L "$current" ]]; then
+        [[ -d "$current" && ! -L "$current" ]] || return 1
+        mv -T -- "$current" "$failed" || return 1
+    fi
+    mv -T -- "$previous" "$current"
+}
+
+rollback_failed_agent_upgrade() {
+    # Never rename payloads while systemd may still have the candidate running.
+    if [[ $HAD_PREVIOUS -eq 1 || $START_ATTEMPTED -eq 1 || $UNIT_REPLACED -eq 1 ]]; then
+        if [[ $START_ATTEMPTED -eq 1 || $WAS_RUNNING -eq 1 || $UNIT_REPLACED -eq 1 ]]; then
+            systemctl stop "$UNIT_NAME" || return 1
+        fi
+    fi
+    if [[ $HAD_PREVIOUS -eq 1 ]]; then
+        local failed="$INSTALL_DIR.failed-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+        restore_previous_agent_payload "$INSTALL_DIR" "$PREVIOUS_DIR" "$failed" || return 1
+        warn "Previous Agent payload restored. Any failed candidate is retained at $failed."
+    fi
+    if [[ $UNIT_REPLACED -eq 1 ]]; then
+        if [[ $HAD_LOCAL_UNIT -eq 1 ]]; then
+            install -m 644 -- "$tmp_dir/previous.service" "$UNIT_TARGET" || return 1
+        elif [[ $HAD_PREVIOUS -eq 1 ]]; then
+            rm -f -- "$UNIT_TARGET" || return 1
+        fi
+        systemctl daemon-reload || return 1
+    fi
+    if [[ $WAS_RUNNING -eq 1 && $STOP_REQUESTED -eq 1 ]]; then
+        systemctl start "$UNIT_NAME" || return 1
+        systemctl is-active --quiet "$UNIT_NAME" || return 1
+        ok "The previously running service was restarted (verify its health separately)."
+    fi
+    return 0
+}
+
 echo "GameServerControl installer (Linux)"
 echo "-----------------------------------"
 echo "Repository: $REPO"
 
 [[ $EUID -eq 0 ]] || fail "Run as root (sudo)."
+command -v flock >/dev/null 2>&1 || fail "flock is required for exclusive Agent updates."
+# This lock is global to the fixed service name, not the configurable path.
+exec 9>/run/gameservercontrol-agent-install.lock
+flock -n 9 || fail "Another Agent installation/update is already running."
+[[ "$INSTALL_DIR" == /* && "$INSTALL_DIR" != / && "$INSTALL_DIR" != */ && ! -L "$INSTALL_DIR" ]] ||
+    fail "GSC_INSTALL must be an absolute real Agent directory without a trailing slash."
+[[ ! -e "$PREVIOUS_DIR" && ! -L "$PREVIOUS_DIR" ]] ||
+    fail "An unresolved previous Agent payload exists at $PREVIOUS_DIR. Inspect/recover it before retrying; it will not be deleted."
+if [[ -e "$INSTALL_DIR" ]]; then
+    [[ -d "$INSTALL_DIR" ]] || fail "Agent install path is not a directory."
+    if [[ ! -f "$INSTALL_DIR/GameServerControl.Agent" ]] && [[ -n "$(ls -A -- "$INSTALL_DIR")" ]]; then
+        fail "Existing Agent directory has no Agent executable. Inspect its contents before retrying."
+    fi
+fi
 
 step "Checking prerequisites"
 for tool in curl tar sha256sum systemctl grep awk od tr hostname; do
@@ -166,8 +227,26 @@ tar_url="$(echo "$release_json" | grep -oP '"browser_download_url":\s*"\Khttps:/
 step "Downloading agent tarball"
 tmp_dir="$(mktemp -d)"
 cleanup() {
-    rm -rf "$tmp_dir"
-    [[ -n "${UPDATE_HEALTH_TOKEN_FILE:-}" ]] && rm -f "$UPDATE_HEALTH_TOKEN_FILE" 2>/dev/null || true
+    local code=$?
+    trap - EXIT
+    set +e
+    if [[ -n "$UPDATE_HEALTH_TOKEN" ]]; then
+        rm -f -- "$UPDATE_HEALTH_TOKEN_FILE" 2>/dev/null || true
+        UPDATE_HEALTH_TOKEN=""
+    fi
+    if [[ $code -ne 0 && $INSTALL_COMMITTED -eq 0 ]]; then
+        if [[ $STOP_REQUESTED -eq 1 || $HAD_PREVIOUS -eq 1 || $UNIT_REPLACED -eq 1 || $START_ATTEMPTED -eq 1 ]]; then
+            if ! rollback_failed_agent_upgrade; then
+                warn "Automatic rollback could not finish. Inspect the Agent, .previous and .failed-* directories and the service before retrying."
+                if [[ $HAD_LOCAL_UNIT -eq 1 && -f "$tmp_dir/previous.service" ]]; then
+                    warn "Previous unit backup retained in $tmp_dir/previous.service."
+                    exit "$code"
+                fi
+            fi
+        fi
+    fi
+    rm -rf -- "$tmp_dir"
+    exit "$code"
 }
 trap cleanup EXIT
 curl -fsSL "$tar_url" -o "$tmp_dir/agent.tar.gz"
@@ -178,7 +257,23 @@ verify_release_checksum "$tmp_dir/SHA256SUMS" "GameServerControl-Agent-linux.tar
     fail "Agent archive SHA-256 verification failed (missing, ambiguous or mismatched digest). Existing service was not modified."
 ok "Downloaded Agent verified against release SHA256SUMS."
 
-if systemctl is-active --quiet "$UNIT_NAME"; then
+# Preserve the exact installed unit before replacing it. Refuse unusual
+# symlinked overrides rather than overwriting their target.
+if [[ -e "$UNIT_TARGET" || -L "$UNIT_TARGET" ]]; then
+    [[ -f "$UNIT_TARGET" && ! -L "$UNIT_TARGET" ]] || fail "Existing systemd unit is not a regular file."
+    cp -- "$UNIT_TARGET" "$tmp_dir/previous.service"
+    HAD_LOCAL_UNIT=1
+fi
+
+# Stop pending/restarting services as well as running ones before moving
+# the executable. A service that was not running is not started on rollback.
+prior_state="$(systemctl show "$UNIT_NAME" --property=ActiveState --value)" ||
+    fail "Could not inspect the existing service state."
+case "$prior_state" in
+    active|activating|reloading) WAS_RUNNING=1 ;;
+esac
+if [[ "$prior_state" != inactive ]]; then
+    STOP_REQUESTED=1
     step "Stopping existing $UNIT_NAME"
     systemctl stop "$UNIT_NAME"
     ok "Stopped."
@@ -201,12 +296,13 @@ if [[ -d "$INSTALL_DIR" ]]; then
 fi
 
 # Rollback previous Agent payload: keep the complete old directory until the replacement service is healthy.
-rm -rf "$PREVIOUS_DIR"
+[[ ! -e "$PREVIOUS_DIR" && ! -L "$PREVIOUS_DIR" ]] ||
+    fail "Previous payload appeared during upgrade; refusing to overwrite it."
 if [[ -d "$INSTALL_DIR" ]] && [[ -f "$INSTALL_DIR/GameServerControl.Agent" ]]; then
-    mv "$INSTALL_DIR" "$PREVIOUS_DIR"
+    mv -T -- "$INSTALL_DIR" "$PREVIOUS_DIR"
     HAD_PREVIOUS=1
 elif [[ -d "$INSTALL_DIR" ]]; then
-    rm -rf "$INSTALL_DIR"
+    rmdir -- "$INSTALL_DIR"
 fi
 mkdir -p "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
@@ -253,9 +349,9 @@ done
 step "Installing systemd unit"
 unit_src="$INSTALL_DIR/$UNIT_NAME"
 [[ -f "$unit_src" ]] || fail "Tarball missing $UNIT_NAME."
-cp "$unit_src" "/etc/systemd/system/$UNIT_NAME"
+UNIT_REPLACED=1
+install -m 644 -- "$unit_src" "$UNIT_TARGET"
 systemctl daemon-reload
-systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || true
 bind="$(grep -oP '"Bind"\s*:\s*"\K[^"]+' "$INSTALL_DIR/appsettings.json" | head -1 || true)"
 health_url="$(local_health_url "${bind:-http://127.0.0.1:5099}")" || fail "Agent:Bind is not a supported local HTTP(S) URL: ${bind:-<empty>}"
 expected_version="${tag#v}"
@@ -265,37 +361,22 @@ chown "$SERVICE_USER:$SERVICE_USER" "$UPDATE_HEALTH_TOKEN_FILE"
 chmod 600 "$UPDATE_HEALTH_TOKEN_FILE"
 skip "Prepared restricted health-only update credential."
 
+START_ATTEMPTED=1
 systemctl start "$UNIT_NAME" || true
-if wait_for_agent_health "$health_url" "$UPDATE_HEALTH_TOKEN" "$expected_version"; then
-    rm -f "$UPDATE_HEALTH_TOKEN_FILE"
-    UPDATE_HEALTH_TOKEN=""
-    ok "$UNIT_NAME passed authenticated health/version checks for $expected_version with a stable process."
-    if [[ $HAD_PREVIOUS -eq 1 ]]; then
-        rm -rf "$PREVIOUS_DIR"
+if ! wait_for_agent_health "$health_url" "$UPDATE_HEALTH_TOKEN" "$expected_version"; then
+    fail "New Agent failed authenticated health/version stability checks."
+fi
+rm -f -- "$UPDATE_HEALTH_TOKEN_FILE"
+UPDATE_HEALTH_TOKEN=""
+INSTALL_COMMITTED=1
+ok "$UNIT_NAME passed authenticated health/version checks for $expected_version with a stable process."
+systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || warn "Agent is healthy but enabling automatic startup failed."
+if [[ $HAD_PREVIOUS -eq 1 ]]; then
+    if rm -rf -- "$PREVIOUS_DIR"; then
         skip "Removed previous Agent payload after authenticated health verification."
+    else
+        warn "Agent is healthy but previous-payload cleanup failed: $PREVIOUS_DIR"
     fi
-else
-    rm -f "$UPDATE_HEALTH_TOKEN_FILE"
-    UPDATE_HEALTH_TOKEN=""
-    if [[ $HAD_PREVIOUS -eq 1 ]] && [[ -d "$PREVIOUS_DIR" ]]; then
-        warn "New Agent failed authenticated health/version stability checks. Rolling back the previous payload."
-        systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-        rm -rf "$INSTALL_DIR"
-        mv "$PREVIOUS_DIR" "$INSTALL_DIR"
-        old_unit="$INSTALL_DIR/$UNIT_NAME"
-        if [[ -f "$old_unit" ]]; then
-            cp "$old_unit" "/etc/systemd/system/$UNIT_NAME"
-            systemctl daemon-reload
-        fi
-        systemctl start "$UNIT_NAME" || true
-        if systemctl is-active --quiet "$UNIT_NAME"; then
-            ok "Previous Agent payload restored and service restarted."
-            fail "New Agent failed authenticated health/version stability checks. The previous Agent payload was restored."
-        fi
-        fail "New Agent failed health verification and rollback could not restart the previous service."
-    fi
-    systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-    fail "New Agent failed authenticated health/version stability checks. Check: journalctl -u $UNIT_NAME -n 50"
 fi
 
 step "Secret state"

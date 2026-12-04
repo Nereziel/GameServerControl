@@ -264,3 +264,42 @@ public static class GscStandardAccountAclProbe
         }
     }
 }
+
+# Test the production directory restore operation and the retry guard using
+# synthetic payloads; do not touch the installed Agent or Runner.
+$restoreFunction = $installerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Restore-PreviousPayload'
+}, $true)
+$guardFunction = $installerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-PreviousPayloadAbsent'
+}, $true)
+if ($null -eq $restoreFunction -or $null -eq $guardFunction) { throw 'Missing production rollback functions.' }
+$restore = $restoreFunction.Body.GetScriptBlock()
+$guard = $guardFunction.Body.GetScriptBlock()
+$rollbackRoot = Join-Path ([IO.Path]::GetTempPath()) ('gsc-rollback-' + [Guid]::NewGuid().ToString('N'))
+$active = Join-Path $rollbackRoot 'Agent'
+$previous = Join-Path $rollbackRoot 'Agent.previous'
+$failed = Join-Path $rollbackRoot 'Agent.failed'
+try {
+    New-Item -ItemType Directory -Path $active, $previous, $failed -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $active 'appsettings.json'), 'incomplete')
+    [IO.File]::WriteAllText((Join-Path $previous 'appsettings.json'), 'old')
+    $refused = $false
+    try { & $guard -Path $previous } catch { $refused = $true }
+    if (-not $refused) { throw 'Retry guard accepted unresolved previous payload.' }
+    $refused = $false
+    try { & $restore -Current $active -Previous $previous -Failed $failed } catch { $refused = $true }
+    if (-not $refused) { throw 'Rollback accepted an occupied failed-payload path.' }
+    if ([IO.File]::ReadAllText((Join-Path $previous 'appsettings.json')) -ne 'old') { throw 'Previous payload changed.' }
+    Remove-Item -LiteralPath $failed
+    & $restore -Current $active -Previous $previous -Failed $failed
+    if ([IO.File]::ReadAllText((Join-Path $active 'appsettings.json')) -ne 'old' -or
+        [IO.File]::ReadAllText((Join-Path $failed 'appsettings.json')) -ne 'incomplete' -or
+        (Test-Path -LiteralPath $previous)) { throw 'Rollback did not restore and preserve both payloads.' }
+    & $guard -Path $previous
+} finally {
+    Remove-Item -LiteralPath $rollbackRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host 'Production Windows rollback directory transaction passed.'

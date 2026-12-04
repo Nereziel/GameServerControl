@@ -51,14 +51,19 @@ for (const [name, text] of [['Windows installer', windows], ['Linux installer', 
     `BUG-02: ${name} must verify process identity is stable across health probes.`);
 }
 
-const windowsHealth = windows.indexOf('/api/health');
-const windowsRemovePrevious = windows.indexOf("Remove-Item $previousAgentDir -Recurse -Force", windowsHealth);
-requireCondition(windowsHealth >= 0 && windowsRemovePrevious > windowsHealth,
-  'BUG-02: Windows must not delete Agent.previous before authenticated health/version verification.');
-
-const linuxHealth = linux.indexOf('/api/health');
-const linuxRemovePrevious = linux.indexOf('rm -rf "$PREVIOUS_DIR"', linuxHealth);
-requireCondition(linuxHealth >= 0 && linuxRemovePrevious > linuxHealth,
-  'BUG-02: Linux must not delete the previous payload before authenticated health/version verification.');
+// Verify actual execution order, not the earlier health URL helper definition.
+const windowsHealth = windows.indexOf('$healthPassed = Test-AgentUpdateHealth');
+const windowsRemovePrevious = windows.indexOf('Remove-Item $previousAgentDir -Recurse -Force');
+requireCondition(windowsHealth >= 0 && windowsRemovePrevious > windowsHealth &&
+  windows.includes('Assert-PreviousPayloadAbsent -Path $previousAgentDir') &&
+  windows.includes('Restore-PreviousPayload -Current $agentDir'),
+  'BUG-02: Windows must retain the previous payload before the health gate and restore it on failure.');
+const linuxHealth = linux.indexOf('if ! wait_for_agent_health');
+const linuxRemovePrevious = linux.indexOf('rm -rf -- "$PREVIOUS_DIR"');
+requireCondition(linuxHealth >= 0 && linuxRemovePrevious > linuxHealth &&
+  linux.includes('rollback_failed_agent_upgrade') &&
+  linux.includes('trap cleanup EXIT') &&
+  linux.includes('INSTALL_COMMITTED=1'),
+  'BUG-02: Linux must preserve the previous payload and roll back pre-health errors.');
 
 console.log('BUG-02 authenticated update health/version rollback contract OK.');
