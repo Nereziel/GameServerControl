@@ -81,7 +81,7 @@ function Assert-ReleaseAssetHash {
 
 function Set-AgentDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return }
+    # The caller expects an existing payload. Do not treat access denied as absence.
 
     # The privileged Agent must not load binaries or configuration writable by
     # an unelevated account. Machine-scope DPAPI is not per-user isolation.
@@ -95,7 +95,9 @@ function Set-AgentDirectoryAcl {
     $both = [System.Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [System.Security.AccessControl.InheritanceFlags]::ContainerInherit
 
     function Test-AgentItemAcl {
-        param($Item, $Acl)
+        param($Item, $Acl, [bool]$IsRoot)
+        # Do not let a later change to the install parent's ACL weaken this root.
+        if ($IsRoot -and (-not $Item.PSIsContainer -or -not $Acl.AreAccessRulesProtected)) { return $false }
         if ($Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
             # An arbitrary owner could rewrite the DACL even without a write ACE.
             return $false
@@ -126,13 +128,17 @@ function Set-AgentDirectoryAcl {
     $pending = [System.Collections.Generic.Stack[string]]::new()
     $pending.Push($Path)
     $repaired = 0
+    $first = $true
     while ($pending.Count -gt 0) {
         $item = Get-Item -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop
+        $isRoot = $first
+        $first = $false
+        if ($isRoot -and -not $item.PSIsContainer) { throw 'Agent payload root must be a directory.' }
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to traverse a reparse point in the privileged Agent payload: $($item.FullName)"
         }
         $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
-        if (-not (Test-AgentItemAcl $item $acl)) {
+        if (-not (Test-AgentItemAcl $item $acl $isRoot)) {
             # Repair only a noncompliant object, not the entire subtree.
             $acl.SetAccessRuleProtection($true, $false)
             foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
@@ -149,7 +155,7 @@ function Set-AgentDirectoryAcl {
             }
             Set-Acl -LiteralPath $item.FullName -AclObject $acl -ErrorAction Stop
             $verified = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
-            if (-not (Test-AgentItemAcl $item $verified)) {
+            if (-not (Test-AgentItemAcl $item $verified $isRoot)) {
                 throw "Could not verify restricted Agent permissions: $($item.FullName)"
             }
             $repaired++
