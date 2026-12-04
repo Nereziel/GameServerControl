@@ -228,12 +228,11 @@ try {
     }
 
     # Stage a replacement from the untouched distribution, then copy committed state.
-    # Do not retain the old process's temporary health credential.
-    Remove-Item -LiteralPath (Join-Path $original '.update-health-token') -Force
     Copy-UpgradeState
     if (Test-Path -LiteralPath (Join-Path $replacement '.update-health-token')) {
         throw 'Upgrade copied an obsolete update-health credential.'
     }
+    Remove-Item -LiteralPath (Join-Path $original '.update-health-token') -Force
     $preserved = Get-Content -LiteralPath (Join-Path $replacement 'appsettings.json') -Raw | ConvertFrom-Json
     if ($preserved.Agent.ApiToken -ne $envelope) { throw 'Upgrade changed the encrypted bootstrap credential.' }
 
