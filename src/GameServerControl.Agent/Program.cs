@@ -294,7 +294,7 @@ app.MapPost("/auth/browser-key/forget", (HttpContext ctx, LocalBrowserIdentity i
 }).AllowAnonymous();
 
 var api = app.MapGroup("/api").RequireAuthorization();
-api.AddEndpointFilter<ApiAuditOutcomeFilter>();
+api.AddEndpointFilter(new ApiAuditOutcomeFilter());
 api.MapPost("/auth/browser-key", (HttpContext ctx, LocalBrowserRegistration input,
     BrowserSessionStore sessions, TokenRegistry registry) =>
 {
