@@ -133,7 +133,7 @@ public static class ServerLifecycleEndpointExtensions
                 return Results.BadRequest(new { error = "Server ID is required." });
             var gate = http.RequestServices.GetRequiredService<ServerLifecycleGate>();
             return await gate.RunExclusiveAsync<object?>(id, async () => await next(context),
-                () => Results.Conflict(new { error = "Another lifecycle operation is running.", code = "busy" }),
+                ApiOperationResults.LifecycleConflict,
                 http.RequestAborted);
         });
 }

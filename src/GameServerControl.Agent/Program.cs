@@ -111,7 +111,7 @@ builder.Services.AddSingleton<ServerDiagnostics>(sp =>
     var dataRoot = cfg["Agent:DataDir"] ?? env.ContentRootPath;
     if (!Path.IsPathRooted(dataRoot)) dataRoot = Path.Combine(env.ContentRootPath, dataRoot);
     return new ServerDiagnostics(Path.Combine(dataRoot, "diagnostics"),
-        sp.GetRequiredService<ILogger<ServerDiagnostics>>());
+        sp.GetRequiredService<ILogger<ServerDiagnostics>>(), sp.GetRequiredService<ServerRegistry>());
 });
 builder.Services.AddSingleton<ServerAlertPolicy>();
 builder.Services.AddSingleton<ServerLifecycleGate>();
@@ -258,9 +258,10 @@ app.MapGet("/webui/{file}", (string file) =>
 
 app.UseWebSockets();
 app.UseAuthentication();
-app.UseAuthorization();
-// Audit must wrap role enforcement to record denied requests too.
+// Audit observes authorization failures and actual endpoint results. It
+// never implements endpoints or independently grants access.
 app.UseMiddleware<AuditMiddleware>();
+app.UseAuthorization();
 app.UseMiddleware<RoleEnforcementMiddleware>();
 
 // Origin-scoped browser WebCrypto keys, not persistent bearer credentials.
@@ -293,6 +294,7 @@ app.MapPost("/auth/browser-key/forget", (HttpContext ctx, LocalBrowserIdentity i
 }).AllowAnonymous();
 
 var api = app.MapGroup("/api").RequireAuthorization();
+api.AddEndpointFilter(new ApiAuditOutcomeFilter());
 api.MapPost("/auth/browser-key", (HttpContext ctx, LocalBrowserRegistration input,
     BrowserSessionStore sessions, TokenRegistry registry) =>
 {
@@ -319,6 +321,13 @@ api.MapServerConfigFiles();
 api.MapOperationalEndpoints();
 api.MapManagedHosts();
 
+// Identity is resolved by normal authenticated endpoint routing.
+api.MapGet("/auth/me", (HttpContext ctx) => Results.Ok(new
+{
+    id = ctx.User.FindFirst(TokenAuthHandler.TokenIdClaim)?.Value,
+    name = ctx.User.Identity?.Name,
+    role = ctx.User.FindFirst(TokenAuthHandler.RoleClaim)?.Value
+}));
 api.MapGet("/health", () => Results.Ok(new { ok = true, ts = DateTimeOffset.UtcNow }));
 api.MapGet("/version", (UpdateChecker checker) => Results.Ok(checker.Latest));
 api.MapPost("/version/check", async (UpdateChecker checker, CancellationToken ct) =>
@@ -363,7 +372,7 @@ api.MapPost("/servers", async (ServerDef def, ServerStore store, ServerLifecycle
         try { return Task.FromResult<IResult>(Results.Ok(store.Add(def))); }
         catch (ArgumentException ex) { return Task.FromResult<IResult>(Results.BadRequest(new { error = ex.Message })); }
         catch (InvalidOperationException ex) { return Task.FromResult<IResult>(Results.Conflict(new { error = ex.Message })); }
-    }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct);
+    }, ApiOperationResults.LifecycleConflict, ct);
 });
 
 api.MapPost("/servers/install", (InstallServerRequest req, ServerInstaller installer, ServerRegistry registry) =>
@@ -490,7 +499,7 @@ api.MapPut("/servers/{id}", async (string id, ServerDef def, ServerStore store, 
         catch (ArgumentException ex) { return Task.FromResult<IResult>(Results.BadRequest(new { error = ex.Message })); }
         catch (InvalidOperationException ex) { return Task.FromResult<IResult>(Results.Conflict(new { error = ex.Message })); }
         catch (KeyNotFoundException) { return Task.FromResult<IResult>(Results.NotFound()); }
-    }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct));
+    }, ApiOperationResults.LifecycleConflict, ct));
 api.MapDelete("/servers/{id}", async (
     string id, ServerRegistry reg, ServerStore store, IWindowsRunnerServiceManager runners,
     ServerRemovalCleanup removal, ServerLifecycleGate lifecycle, CancellationToken ct) =>
@@ -527,19 +536,25 @@ api.MapDelete("/servers/{id}", async (
                 Results.Accepted(value: new { code = "relay_cleanup_pending", message = "Server removed; public relay cleanup is queued for retry." });
         }
         finally { if (deprovisioned) runners.CompleteDeprovision(id); }
-    }, () => Results.Conflict(new { error = "Another lifecycle operation is running." }), ct)).RequireAuthorization("admin");
+    }, ApiOperationResults.LifecycleConflict, ct)).RequireAuthorization("admin");
 
-api.MapPost("/servers/{id}/delete-completely", async (string id, DeleteServerRequest request,
+api.MapPost("/servers/{id}/delete-completely", async (string id, HttpRequest http,
     ServerDeletionService deletion, CancellationToken ct) =>
 {
-    var result = await deletion.DeleteCompletelyAsync(id, request, ct);
-    if (result.Success) return Results.Ok(result);
-    return result.Code switch
+    // Keep the structured error contract for malformed/missing JSON while
+    // using the endpoint's normal Admin authorization and singleton service.
+    if (!http.HasJsonContentType())
+        return Results.Json(new DeleteServerResult(false, "invalid_request", "A JSON request body is required."),
+            statusCode: http.ContentLength is > 0 ? StatusCodes.Status415UnsupportedMediaType : StatusCodes.Status400BadRequest);
+    DeleteServerRequest? request;
+    try { request = await http.ReadFromJsonAsync<DeleteServerRequest>(cancellationToken: ct); }
+    catch (System.Text.Json.JsonException)
     {
-        "not_found" => Results.NotFound(result),
-        "busy" => Results.Conflict(result),
-        _ => Results.BadRequest(result)
-    };
+        return Results.BadRequest(new DeleteServerResult(false, "invalid_request", "Invalid JSON request."));
+    }
+    if (request is null)
+        return Results.BadRequest(new DeleteServerResult(false, "invalid_request", "Request body is required."));
+    return ApiOperationResults.PermanentDeletion(await deletion.DeleteCompletelyAsync(id, request, ct));
 }).RequireAuthorization("admin");
 
 api.MapGet("/servers/{id}/relay", async (string id, PublicRelayManager relay, CancellationToken ct) =>

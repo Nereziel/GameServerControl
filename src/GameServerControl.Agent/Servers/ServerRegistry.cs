@@ -40,7 +40,7 @@ public sealed class ServerRegistry
 
     public ServerDef? Get(string id)
     {
-        lock (_lock) return _servers.FirstOrDefault(s => s.Id == id);
+        lock (_lock) return _servers.FirstOrDefault(s => ServerIds.Equals(s.Id, id));
     }
 
     public bool Reload()
@@ -63,6 +63,7 @@ public sealed class ServerRegistry
             }
             SecretFilePermissions.RestrictExisting(_path);
             var raw = ReadStoredServers(_path);
+            ServerIds.ValidateRegistry(raw);
             var migratePrimary = raw.Any(s => ServerSecretStorage.NeedsProtection(s, _protector));
             if (migratePrimary)
             {

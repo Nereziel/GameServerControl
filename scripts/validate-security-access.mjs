@@ -17,10 +17,16 @@ function rejectToken(source, token, message) {
   if (source.includes(token)) throw new Error(`${message}: unexpected ${token}`);
 }
 
-requireToken(agentSurface, '/api/auth/me', 'Authenticated identity endpoint is required');
+requireToken(program, 'api.MapGet("/auth/me"', 'Authenticated identity endpoint must use endpoint routing');
+requireToken(program, 'app.MapGroup("/api").RequireAuthorization()', 'Identity route must require authentication');
+rejectToken(audit, 'HandleCompleteDeleteAsync', 'Audit middleware must not dispatch permanent deletion');
+rejectToken(audit, 'HandleAuthMeAsync', 'Audit middleware must not dispatch identity discovery');
+if (!(program.indexOf('app.UseAuthentication();') < program.indexOf('app.UseMiddleware<AuditMiddleware>();') &&
+      program.indexOf('app.UseMiddleware<AuditMiddleware>();') < program.indexOf('app.UseAuthorization();')))
+  throw new Error('Audit must observe authorization outcomes after authentication.');
 requireToken(agentSurface, 'TokenAuthHandler.TokenIdClaim', 'Identity endpoint must surface the authenticated token id');
 requireToken(agentSurface, 'TokenAuthHandler.RoleClaim', 'Identity endpoint must surface the authenticated role');
-requireToken(audit, 'IsAuthenticated', 'Identity endpoint must reject unauthenticated requests');
+requireToken(program, 'api.MapPost("/servers/{id}/delete-completely"', 'Permanent deletion must use endpoint routing');
 
 requireToken(hub, '[Authorize(Policy = "admin")]', 'Interactive SignalR console input must remain Admin-only');
 requireToken(hub, 'SendConsoleInput', 'Interactive SignalR console input contract is required');
