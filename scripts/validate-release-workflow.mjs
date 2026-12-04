@@ -8,6 +8,17 @@ function requireToken(token, message) {
 
 requireToken('\n  validate:\n', 'Release workflow must define a validation gate');
 requireToken('needs: prepare', 'Validation gate must use the exact release source resolved by prepare');
+requireToken('uses: ./.github/workflows/runtime-integration.yml', 'Release must reuse the cross-platform runtime test workflow');
+requireToken('source_ref: ${{ needs.prepare.outputs.ref }}', 'Runtime tests must target the exact release commit');
+requireToken('needs: [prepare, validate, runtime, build-windows, build-linux]', 'Publishing must depend on every validation and packaging job');
+requireToken("github.event_name != 'workflow_dispatch' || inputs.validate_only == false", 'Validation-only releases must not publish');
+const runtime = fs.readFileSync('.github/workflows/runtime-integration.yml', 'utf8');
+if (!runtime.includes('workflow_call:') ||
+    !runtime.includes('os: [ubuntu-24.04, windows-latest]') ||
+    !runtime.includes('ref: ${{ inputs.source_ref || github.sha }}') ||
+    !runtime.includes('dotnet test tests/GameServerControl.Agent.IntegrationTests/') ||
+    !runtime.includes('./scripts/test-windows-scheduled-maintenance.ps1'))
+  throw new Error('Release runtime workflow must test the selected commit on both systems, including Windows scheduled maintenance.');
 requireToken('node scripts/version.mjs validate-tag "$RELEASE_TAG"', 'Release gate must validate release tag SemVer independently of repository version');
 requireToken('node scripts/version.mjs check', 'Release gate must validate the repository version format');
 requireToken('-p:Version=${{ needs.prepare.outputs.version }}', 'Release packages must inherit their version from the release tag');
@@ -34,8 +45,10 @@ const releaseBlockStart = workflow.indexOf('\n  release:', buildLinux);
 const linuxBlock = workflow.slice(buildLinux, releaseBlockStart < 0 ? workflow.length : releaseBlockStart);
 
 for (const [name, block] of [['build-windows', windowsBlock], ['build-linux', linuxBlock]]) {
-  if (!block.includes('needs: [prepare, validate]'))
-    throw new Error(`${name} must be gated by prepare + validate.`);
+  if (!block.includes('needs: [prepare, validate, runtime]'))
+    throw new Error(`${name} must be gated by prepare + validate + runtime.`);
+  if (!block.includes('./scripts/test-agent-package.ps1 -PackageDirectory'))
+    throw new Error(`${name} must start and verify its actual packaged Agent before uploading artifacts.`);
 }
 
 const exactProductVersionFlag = '-p:IncludeSourceRevisionInInformationalVersion=false';

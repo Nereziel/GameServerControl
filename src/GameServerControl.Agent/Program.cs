@@ -23,7 +23,11 @@ if (args.Length == 3 && args[0] == "--scheduled-maintenance")
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
-    Args = args,
+    // Persisted settings contain encrypted envelopes, while the running Agent
+    // consumes decrypted values. A JSON watcher reload during startup migration
+    // can otherwise overwrite those values with ciphertext. Apply manual edits
+    // on restart; mutable API-owned state has its own explicit persistence.
+    Args = args.Append("--hostBuilder:reloadConfigOnChange=false").ToArray(),
     ContentRootPath = AppContext.BaseDirectory
 });
 builder.Host.UseWindowsService();
@@ -175,8 +179,8 @@ builder.Services.AddSingleton<LogTailService>();
 {
     using var startupLoggerFactory = LoggerFactory.Create(b => b.AddConsole());
     var startupLogger = startupLoggerFactory.CreateLogger("FirstRunTokenGenerator");
-    if (FirstRunTokenGenerator.EnsureToken(builder.Configuration, AppContext.BaseDirectory, startupLogger, out var resolvedToken))
-        builder.Configuration["Agent:ApiToken"] = resolvedToken;
+    FirstRunTokenGenerator.EnsureToken(builder.Configuration, AppContext.BaseDirectory, startupLogger, out var resolvedToken);
+    builder.Configuration["Agent:ApiToken"] = resolvedToken;
 }
 
 builder.Services.AddSingleton<AuditLogger>();

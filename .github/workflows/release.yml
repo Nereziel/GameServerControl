@@ -12,6 +12,10 @@ on:
       tag:
         description: 'New release tag to create from current main (e.g. v1.1.2)'
         required: true
+      validate_only:
+        description: Build and verify all packages without publishing a tag or release
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -167,10 +171,17 @@ jobs:
           npx wrangler deploy --dry-run --secrets-file /tmp/gsc-cloud-release-ci-secrets.json --outdir ../../publish/Cloud-worker-release-check
           rm -f /tmp/gsc-cloud-release-ci-secrets.json
 
+  runtime:
+    name: Release runtime integration tests
+    needs: prepare
+    uses: ./.github/workflows/runtime-integration.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.ref }}
+
   build-windows:
     name: Build Windows agent + runner + tray
     runs-on: windows-latest
-    needs: [prepare, validate]
+    needs: [prepare, validate, runtime]
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -228,6 +239,10 @@ jobs:
           if ($tray -ne $expected) { throw "Tray ProductVersion '$tray' does not match release '$expected'." }
           Write-Host "Verified Agent + Runner + Tray version $expected"
 
+      - name: Exercise packaged Windows Agent
+        shell: pwsh
+        run: ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+
       - name: Zip Windows packages
         shell: pwsh
         run: |
@@ -249,7 +264,7 @@ jobs:
   build-linux:
     name: Build Linux agent + relay
     runs-on: ubuntu-24.04
-    needs: [prepare, validate]
+    needs: [prepare, validate, runtime]
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -291,6 +306,10 @@ jobs:
           -p:IncludeSourceRevisionInInformationalVersion=false
           -o publish/Relay-linux
 
+      - name: Exercise packaged Linux Agent
+        shell: pwsh
+        run: ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+
       - name: Stage deploy artifacts
         run: |
           cp deploy/linux/gameservercontrol-agent.service publish/Agent-linux/
@@ -321,7 +340,8 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-24.04
-    needs: [prepare, build-windows, build-linux]
+    needs: [prepare, validate, runtime, build-windows, build-linux]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.validate_only == false }}
     permissions:
       contents: write
     steps:

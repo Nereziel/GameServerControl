@@ -30,7 +30,8 @@ requireCondition(
 const workflows = [
   '.github/workflows/build.yml',
   '.github/workflows/cloudflare-deploy.yml',
-  '.github/workflows/release.yml'
+  '.github/workflows/release.yml',
+  '.github/workflows/runtime-integration.yml'
 ];
 
 for (const workflow of workflows) {
@@ -53,6 +54,15 @@ for (const workflow of workflows) {
 
   const uses = [...text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)(?:\s+#.*)?$/gm)].map(match => match[1]);
   for (const action of uses) {
+    // A relative reusable workflow is resolved from the same commit as its
+    // caller. Permit only this reviewed local workflow, and validate its own
+    // permissions and external actions through the workflows list above.
+    if (workflow === '.github/workflows/release.yml' &&
+        action === './.github/workflows/runtime-integration.yml') {
+      requireCondition(/\n  workflow_call:\s*\n/.test(read('.github/workflows/runtime-integration.yml')),
+        'SUP-02: local release runtime workflow must declare workflow_call.');
+      continue;
+    }
     const at = action.lastIndexOf('@');
     requireCondition(at > 0, `SUP-02: ${workflow} has malformed action reference ${action}.`);
     const ref = action.slice(at + 1);
