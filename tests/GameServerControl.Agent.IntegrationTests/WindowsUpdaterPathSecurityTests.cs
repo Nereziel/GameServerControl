@@ -25,7 +25,7 @@ public sealed class WindowsUpdaterPathSecurityTests
             return;
         }
 
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             "GscUpdaterPathTest-" + Guid.NewGuid().ToString("N"));
         var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
@@ -60,6 +60,20 @@ public sealed class WindowsUpdaterPathSecurityTests
             helper.SetAccessControl(unsafeFile);
             Assert.False(WindowsUpdaterPathSecurity.TryValidate(helper.FullName, out _));
             helper.SetAccessControl(fileAcl);
+
+            // Creating other children of an ancestor is not permission to
+            // replace an existing protected installation directory.
+            var createSiblingAcl = rootInfo.GetAccessControl();
+            createSiblingAcl.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.CreateDirectories, AccessControlType.Allow));
+            rootInfo.SetAccessControl(createSiblingAcl);
+            Assert.True(WindowsUpdaterPathSecurity.TryValidate(helper.FullName, out error), error);
+
+            // Retain the stricter checks for write attributes and deletion.
+            var unsafeAttributes = rootInfo.GetAccessControl();
+            unsafeAttributes.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.WriteAttributes, AccessControlType.Allow));
+            rootInfo.SetAccessControl(unsafeAttributes);
+            Assert.False(WindowsUpdaterPathSecurity.TryValidate(helper.FullName, out _));
+            rootInfo.SetAccessControl(directoryAcl);
 
             // A protected child is not safe if its parent grants DELETE_CHILD.
             var unsafeRoot = rootInfo.GetAccessControl();

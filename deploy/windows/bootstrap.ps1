@@ -55,7 +55,7 @@
                 if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
                 if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
                     $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
-                    throw "Updater path can be modified or replaced by an untrusted account: $current"
+                    throw ("Updater path can be modified or replaced by an untrusted account: {0}; SID {1}; access mask 0x{2:X8}" -f $current, $ace.SecurityIdentifier.Value, $ace.AccessMask)
                 }
             }
             $parent = [IO.Directory]::GetParent($current)
@@ -101,9 +101,12 @@
     }
 
     function New-PrivateUpdateStaging {
-        $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
-        if ([string]::IsNullOrWhiteSpace($parent)) { throw 'Cannot resolve the system ProgramData directory.' }
-        $path = Join-Path $parent ('gsc-verified-update-' + [Guid]::NewGuid().ToString('N'))
+        $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+        if ([string]::IsNullOrWhiteSpace($parent)) { throw 'Cannot resolve the system Program Files directory.' }
+        # ProgramData normally grants additional effective write-attribute
+    # rights to ordinary users. Do not waive ancestor validation there;
+    # use a protected system directory for privileged executable bytes.
+    $path = Join-Path $parent ('gsc-verified-update-' + [Guid]::NewGuid().ToString('N'))
         New-TrustedUpdateDirectory -Path $path
         return $path
     }

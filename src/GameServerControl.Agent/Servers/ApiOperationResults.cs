@@ -11,7 +11,7 @@ public static class ApiOperationResults
         result.Success ? Results.Ok(result) : result.Code switch
         {
             "not_found" => Results.NotFound(result),
-            "busy" => Results.Conflict(result),
+            "busy" or "delete_recovery_conflict" => Results.Conflict(result),
             _ => Results.BadRequest(result)
         };
 }

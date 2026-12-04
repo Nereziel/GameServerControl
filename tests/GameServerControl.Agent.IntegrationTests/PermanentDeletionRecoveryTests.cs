@@ -77,6 +77,15 @@ public sealed class PermanentDeletionRecoveryTests
         Assert.Throws<InvalidOperationException>(() => store.CommitPermanentDeletion(def, root, false, true,
             () => { }, () => invoked = true));
         Assert.False(invoked);
+        Assert.Throws<InvalidOperationException>(() => store.CommitPermanentDeletion(def, root, false, false,
+            () => { }, () => invoked = true));
+        Assert.False(invoked);
+        // A metadata edit cannot silently erase the prior destructive intent.
+        var renamed = store.Update(def.Id, def with { Name = def.Name + " renamed", DiscordWebhookUrl = null });
+        Assert.NotNull(store.PendingPermanentDeletion(renamed.Id));
+        Assert.Throws<InvalidOperationException>(() => store.CommitPermanentDeletion(renamed, root, false, false,
+            () => { }, () => invoked = true));
+        Assert.False(invoked);
         Assert.True(File.Exists(def.GuestExePath));
         Assert.NotNull(registry.Get("alpha"));
         Assert.True(store.Delete("alpha"));
@@ -84,6 +93,61 @@ public sealed class PermanentDeletionRecoveryTests
         Assert.NotNull(store.Add(def with { DiscordWebhookUrl = null }));
         Assert.Null(store.PendingPermanentDeletion("alpha"));
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Retry_of_interrupted_delete_refuses_restored_directory(bool rename)
+    {
+        using var factory = new AgentTestFactory();
+        var root = Path.Combine(Path.GetTempPath(), "gsc-recreated-delete-" + Guid.NewGuid().ToString("N"));
+        var game = Path.Combine(root, "alpha");
+        Directory.CreateDirectory(game);
+        try
+        {
+            var exe = Path.Combine(game, "server.bin");
+            await File.WriteAllTextAsync(exe, "original fixture");
+            using var app = factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
+                config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Agent:PermanentDeleteRoot"] = root,
+                    ["Agent:DisableStatusMonitoring"] = "true",
+                    ["Agent:PublicRelay:StatePath"] = Path.Combine(factory.TempRoot, "recreated-relay.json")
+                })));
+            using var client = app.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", AgentTestFactory.AdminToken);
+            var registry = app.Services.GetRequiredService<ServerRegistry>();
+            var store = app.Services.GetRequiredService<ServerStore>();
+            var def = store.Update("alpha", registry.Get("alpha")! with { GuestWorkingDir = game, GuestExePath = exe, DiscordWebhookUrl = null });
+            Assert.Throws<IOException>(() => store.CommitPermanentDeletion(def, game, false, false,
+                () => { }, () => { Directory.Delete(game, true); throw new IOException("interrupted"); }));
+            Directory.CreateDirectory(game);
+            await File.WriteAllTextAsync(exe, "replacement server");
+            var save = Path.Combine(game, "world.save");
+            await File.WriteAllTextAsync(save, "restored world");
+            if (rename)
+                def = store.Update(def.Id, def with { Name = def.Name + " restored" });
+
+            using var response = await client.PostAsJsonAsync("/api/servers/alpha/delete-completely",
+                new DeleteServerRequest(def.Name, false));
+            var body = await response.Content.ReadFromJsonAsync<DeleteServerResult>();
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.NotNull(body);
+            Assert.Equal("delete_recovery_conflict", body.Code);
+            Assert.False(body.Success);
+            Assert.Equal("replacement server", await File.ReadAllTextAsync(exe));
+            Assert.Equal("restored world", await File.ReadAllTextAsync(save));
+            Assert.NotNull(registry.Get(def.Id));
+            Assert.NotNull(store.PendingPermanentDeletion(def.Id));
+
+            // Ordinary unregister resolves the stale metadata without deleting
+            // the operator's restored files.
+            Assert.True(store.Delete(def.Id));
+            Assert.Null(store.PendingPermanentDeletion(def.Id));
+            Assert.True(File.Exists(save));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task Permanent_deletion_never_accepts_the_volume_root()
     {

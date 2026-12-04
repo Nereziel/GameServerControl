@@ -75,7 +75,7 @@ public static class WindowsUpdaterPathSecurity
                 if ((common.AceFlags & AceFlags.InheritOnly) != 0) continue;
                 if (common.AceQualifier == AceQualifier.AccessAllowed &&
                     !TrustedSids.Contains(common.SecurityIdentifier.Value) && (common.AccessMask & mask) != 0)
-                    throw new InvalidOperationException($"Untrusted account can modify or replace: {current}");
+                    throw new InvalidOperationException($"Untrusted account can modify or replace: {current}; SID {common.SecurityIdentifier.Value}; access mask 0x{common.AccessMask:X8}");
             }
 
             var parent = Directory.GetParent(current);

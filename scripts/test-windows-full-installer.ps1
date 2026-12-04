@@ -18,7 +18,7 @@ if (Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)
 $agentPayload = (Resolve-Path -LiteralPath $AgentPackage).Path
 $runnerPayload = (Resolve-Path -LiteralPath $RunnerPackage).Path
 $id = [Guid]::NewGuid().ToString('N')
-$scratch = Join-Path $env:ProgramData ('GscInstallerFixture-' + $id)
+$scratch = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) ('GscInstallerFixture-' + $id)
 $fixtureRoot = Join-Path $scratch 'installed'
 $installedAgent = Join-Path $fixtureRoot 'Agent'
 $installedRunner = Join-Path $fixtureRoot 'Runner'
