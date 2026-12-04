@@ -78,13 +78,13 @@ Write-Host 'Windows release-verified one-line bootstrap syntax/security contract
 # Folder inheritance grants are supplemented by explicit permissions for descendants.
 $installerSource = Get-Content -LiteralPath $installerPath -Raw
 $explicitFileGrant = "icacls.exe `$Path /grant '*S-1-5-18:F' '*S-1-5-32-544:F' /T /C"
-if (([regex]::Matches($installerSource, [regex]::Escape($explicitFileGrant))).Count -ne 2) {
-    throw 'Both Agent and Runner must grant SYSTEM/Administrators explicit file permissions.'
+if (([regex]::Matches($installerSource, [regex]::Escape($explicitFileGrant))).Count -ne 1) {
+    throw 'Runner must retain its explicit SYSTEM/Administrators file grants; Agent uses verified targeted ACL repair.'
 }
 if (-not $installerSource.Contains('icacls.exe $Path /grant "${serviceAccount}:(RX)" /T /C', [StringComparison]::Ordinal)) {
     throw 'Runner payloads must have explicit read/execute rights for their service account.'
 }
-Write-Host 'Windows explicit Agent/Runner file ACL regression contract OK.'
+Write-Host 'Windows Runner explicit file ACL contract OK.'
 
 # Exercise the installer state-copy function on an isolated fixture without running the installer.
 $installerTokens = $null
@@ -132,3 +132,135 @@ try {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host 'Windows upgrade state preservation fixture passed.'
+
+# Real filesystem fixture, not a production install. The temporary standard
+# account is created only on an ephemeral GitHub-hosted Windows CI runner.
+if ($IsWindows) {
+    $protectFunction = $installerAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-AgentDirectoryAcl'
+    }, $true)
+    if ($null -eq $protectFunction) { throw 'Missing Agent ACL validation/repair function.' }
+    $protect = $protectFunction.Body.GetScriptBlock()
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        if ($env:GITHUB_ACTIONS -eq 'true') { throw 'Windows ACL CI requires an elevated runner.' }
+        Write-Host 'Skipping elevated ACL fixture on non-administrator development session.'
+    } else {
+        $aclRoot = Join-Path $env:ProgramData ('GscAclFixture-' + [Guid]::NewGuid().ToString('N'))
+        $source = Join-Path $aclRoot 'previous'
+        $dest = Join-Path $aclRoot 'replacement'
+        $account = $null
+        try {
+            New-Item -ItemType Directory -Path $source, $dest -Force | Out-Null
+            & $protect -Path $source
+            & $protect -Path $dest
+            $configuration = Join-Path $source 'appsettings.json'
+            $binary = Join-Path $source 'GameServerControl.Agent.exe'
+            [IO.File]::WriteAllText($configuration, 'synthetic secret')
+            [IO.File]::WriteAllText($binary, 'synthetic executable')
+            $unsafe = Get-Acl -LiteralPath $configuration
+            $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            $allow = [Security.AccessControl.FileSystemAccessRule]::new($users,
+                [Security.AccessControl.FileSystemRights]::Read,
+                [Security.AccessControl.AccessControlType]::Allow)
+            $unsafe.AddAccessRule($allow)
+            Set-Acl -LiteralPath $configuration -AclObject $unsafe
+            & $protect -Path $source
+            $rules = (Get-Acl -LiteralPath $configuration).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            if (@($rules | Where-Object { $_.IdentityReference.Value -eq $users.Value }).Count -ne 0) {
+                throw 'Unsafe explicit Users ACL survived repair.'
+            }
+
+            $before = @{}
+            foreach ($path in @($source, $configuration, $binary)) {
+                $before[$path] = (Get-Acl -LiteralPath $path).Sddl
+            }
+            & $protect -Path $source
+            foreach ($path in $before.Keys) {
+                if ((Get-Acl -LiteralPath $path).Sddl -ne $before[$path]) {
+                    throw "Protected existing ACL was unexpectedly changed: $path"
+                }
+            }
+
+            & $copy -Source $source -Destination $dest
+            $newConfig = Join-Path $dest 'appsettings.json'
+            $newBinary = Join-Path $dest 'GameServerControl.Agent.exe'
+            [IO.File]::WriteAllText($newBinary, 'new synthetic executable')
+            & $protect -Path $dest
+            if ([IO.File]::ReadAllText($newConfig) -ne 'synthetic secret') {
+                throw 'Restricted upgrade did not preserve configuration.'
+            }
+            [IO.File]::AppendAllText($newConfig, ' edited by elevated administrator')
+            if (-not [IO.File]::ReadAllText($newConfig).EndsWith('edited by elevated administrator')) {
+                throw 'Elevated configuration edit failed.'
+            }
+
+            if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) {
+                $name = 'gscAcl' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+                $password = ConvertTo-SecureString ('Gsc!9z' + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+                $account = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires
+                if (@(Get-LocalGroupMember -SID $users | Where-Object { $_.SID -eq $account.SID }).Count -eq 0) {
+                    Add-LocalGroupMember -SID $users -Member $account
+                }
+                # A hosted runner may not have an interactive desktop for
+                # CreateProcessWithLogonW. Use a real standard-account token
+                # and the OS access check on the impersonated thread instead.
+                Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
+public static class GscStandardAccountAclProbe
+{
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LogonUser(string name, string domain, IntPtr password,
+        int logonType, int provider, out SafeAccessTokenHandle token);
+
+    public static void Verify(string name, string domain, IntPtr password, string[] configs, string[] binaries)
+    {
+        if (!LogonUser(name, domain, password, 2, 0, out var token))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Standard-account logon failed.");
+        using (token)
+            WindowsIdentity.RunImpersonated(token, () =>
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                    throw new InvalidOperationException("Probe unexpectedly has Administrator rights.");
+                foreach (var path in configs)
+                {
+                    Denied(() => File.ReadAllText(path), "read configuration");
+                    Denied(() => File.AppendAllText(path, "untrusted edit"), "write configuration");
+                }
+                foreach (var path in binaries)
+                    Denied(() => File.AppendAllText(path, "untrusted edit"), "write executable");
+            });
+    }
+
+    private static void Denied(Action operation, string description)
+    {
+        try { operation(); }
+        catch (UnauthorizedAccessException) { return; }
+        throw new InvalidOperationException("Standard account could " + description);
+    }
+}
+'@
+                $passwordPtr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
+                try {
+                    [GscStandardAccountAclProbe]::Verify($name, $env:COMPUTERNAME, $passwordPtr,
+                        [string[]]@($configuration, $newConfig), [string[]]@($binary, $newBinary))
+                } finally {
+                    [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($passwordPtr)
+                }
+                Write-Host 'Real Windows standard-account read/write denial passed before and after upgrade.'
+            }
+            Write-Host 'Agent targeted ACL repair, stable existing ACLs and elevated configuration edit passed.'
+        } finally {
+            if ($null -ne $account) { Remove-LocalUser -SID $account.SID -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $aclRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
