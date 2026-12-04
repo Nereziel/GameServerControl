@@ -49,6 +49,7 @@ $runnerSwapStarted = $false
 $serviceConfigChanged = $false
 $previousService = $null
 $updateHealthTokenPath = $null
+$tmpRoot = $null
 
 function Write-Step($msg) { Write-Host ''; Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "    OK: $msg" -ForegroundColor Green }
@@ -365,6 +366,15 @@ function Test-AgentUpdateHealth {
     return $false
 }
 
+# Serialize by the fixed Windows service name so concurrent GUI/tray/CLI
+# upgrades cannot overwrite one another's rollback state.
+$installerMutex = [Threading.Mutex]::new($false, 'Global\GameServerControlAgentInstaller')
+$lockOwned = $false
+try {
+    try { $lockOwned = $installerMutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $lockOwned = $true }
+    if (-not $lockOwned) { throw 'Another Agent installation/update is already running.' }
+
 Write-Host ''
 Write-Host 'GameServerControl installer (Windows)'
 Write-Host '-------------------------------------'
@@ -400,8 +410,9 @@ Assert-PreviousPayloadAbsent -Path $previousAgentDir
 Assert-PreviousPayloadAbsent -Path $previousRunnerDir
 
 Write-Step 'Downloading and verifying Agent + Web UI'
-$tmpRoot = Join-Path $env:TEMP "gsc-install-$(Get-Random -Maximum 99999)"
-New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+$tmpRoot = Join-Path $env:ProgramData ('gsc-install-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpRoot -ErrorAction Stop | Out-Null
+Set-AgentDirectoryAcl -Path $tmpRoot
 $checksumsPath = Join-Path $tmpRoot 'SHA256SUMS'
 Invoke-WebRequest -Uri $checksumAsset.browser_download_url -OutFile $checksumsPath
 
@@ -431,24 +442,25 @@ if ($installTray) {
 try {
 $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
 $previousService = Get-CimInstance Win32_Service -Filter "Name='$svcName'" -ErrorAction Stop
-$agentWasRunning = $null -ne $svc -and $svc.Status -eq 'Running'
+$agentWasRunning = $null -ne $svc -and $svc.Status -in @('Running', 'StartPending', 'ContinuePending')
 $runnerServices = @(Get-Service -Name 'GameServerControlRunner_*' -ErrorAction SilentlyContinue)
-$runningRunnerServiceNames = @($runnerServices | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
+$runningRunnerServiceNames = @($runnerServices | Where-Object { $_.Status -in @('Running', 'StartPending', 'ContinuePending') } | ForEach-Object { $_.Name })
 $servicesTouched = $true
-if ($agentWasRunning) {
+if ($svc -and $svc.Status -ne 'Stopped') {
     Write-Step "Stopping existing $svcName service"
     Stop-Service -Name $svcName -Force
     $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
     Write-Ok 'Stopped.'
 }
 
-if ($runningRunnerServiceNames.Count -gt 0) {
+$runnersToStop = @($runnerServices | Where-Object { $_.Status -ne 'Stopped' })
+if ($runnersToStop.Count -gt 0) {
     Write-Step 'Stopping existing per-server Runner services'
-    foreach ($runnerServiceName in $runningRunnerServiceNames) {
-        Stop-Service -Name $runnerServiceName -Force -ErrorAction Stop
-        (Get-Service -Name $runnerServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+    foreach ($runnerService in $runnersToStop) {
+        Stop-Service -Name $runnerService.Name -Force -ErrorAction Stop
+        (Get-Service -Name $runnerService.Name).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
     }
-    Write-Ok "Stopped $($runningRunnerServiceNames.Count) Runner service(s)."
+    Write-Ok "Stopped $($runnersToStop.Count) Runner service(s)."
 }
 
 if (Test-Path -LiteralPath $agentDir) {
@@ -559,10 +571,12 @@ $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Step "Refreshing $svcName service"
     $serviceConfigChanged = $true
-    Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', "`"$svcExePath`"", 'start=', 'auto') -Label 'sc.exe config' | Out-Null
+    # Retain administrator-configured startup mode on existing services.
+    Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', "`"$svcExePath`"") -Label 'sc.exe config' | Out-Null
 } else {
     Write-Step "Registering $svcName Windows service"
-    Invoke-Sc -ScArgs @('create', $svcName, 'binPath=', "`"$svcExePath`"", 'start=', 'auto', 'DisplayName=', 'GameServerControl Agent') -Label 'sc.exe create' | Out-Null
+    # A failed fresh install must not start its incomplete payload on reboot.
+    Invoke-Sc -ScArgs @('create', $svcName, 'binPath=', "`"$svcExePath`"", 'start=', 'demand', 'DisplayName=', 'GameServerControl Agent') -Label 'sc.exe create' | Out-Null
 }
 try {
     Invoke-Sc -ScArgs @('description', $svcName, "GameServerControl Agent/API/Web UI. github.com/$repo") -Label 'sc.exe description' | Out-Null
@@ -740,6 +754,9 @@ if ($healthPassed -and $runningRunnerServiceNames.Count -gt 0) {
 if (-not $healthPassed -or -not $runnerRestartPassed) {
     throw 'New Agent/Runner update failed health or Runner restart verification.'
 }
+if ($null -eq $previousService) {
+    Invoke-Sc -ScArgs @('config', $svcName, 'start=', 'auto') -Label 'enable verified fresh Agent service' | Out-Null
+}
 } catch {
     $failure = $_
     try {
@@ -773,13 +790,7 @@ if (-not $healthPassed -or -not $runnerRestartPassed) {
             Write-Ok 'Previous Runner payload restored.'
         }
         if ($serviceConfigChanged -and $null -ne $previousService) {
-            $oldStart = switch ($previousService.StartMode) {
-                'Auto' { 'auto' }
-                'Manual' { 'demand' }
-                'Disabled' { 'disabled' }
-                default { throw "Unexpected prior Agent startup mode: $($previousService.StartMode)" }
-            }
-            Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', $previousService.PathName, 'start=', $oldStart) -Label 'restore previous service registration' | Out-Null
+            Invoke-Sc -ScArgs @('config', $svcName, 'binPath=', $previousService.PathName) -Label 'restore previous service registration' | Out-Null
         }
         if ($servicesTouched) {
             if ($agentWasRunning) {
@@ -871,4 +882,8 @@ Write-Host '  Web UI:  http://localhost:5099/'
 Write-Host "  Config:  $appSettings"
 if (Test-Path $trayExe) { Write-Host "  Tray:    $trayExe" }
 Write-Host ''
-
+} finally {
+    if ($tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($lockOwned) { $installerMutex.ReleaseMutex() }
+    $installerMutex.Dispose()
+}

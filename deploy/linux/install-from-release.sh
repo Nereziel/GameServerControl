@@ -141,6 +141,10 @@ echo "-----------------------------------"
 echo "Repository: $REPO"
 
 [[ $EUID -eq 0 ]] || fail "Run as root (sudo)."
+command -v flock >/dev/null 2>&1 || fail "flock is required for exclusive Agent updates."
+# This lock is global to the fixed service name, not the configurable path.
+exec 9>/run/gameservercontrol-agent-install.lock
+flock -n 9 || fail "Another Agent installation/update is already running."
 [[ "$INSTALL_DIR" == /* && "$INSTALL_DIR" != / && "$INSTALL_DIR" != */ && ! -L "$INSTALL_DIR" ]] ||
     fail "GSC_INSTALL must be an absolute real Agent directory without a trailing slash."
 [[ ! -e "$PREVIOUS_DIR" && ! -L "$PREVIOUS_DIR" ]] ||
@@ -261,8 +265,14 @@ if [[ -e "$UNIT_TARGET" || -L "$UNIT_TARGET" ]]; then
     HAD_LOCAL_UNIT=1
 fi
 
-if systemctl is-active --quiet "$UNIT_NAME"; then
-    WAS_RUNNING=1
+# Stop pending/restarting services as well as running ones before moving
+# the executable. A service that was not running is not started on rollback.
+prior_state="$(systemctl show "$UNIT_NAME" --property=ActiveState --value)" ||
+    fail "Could not inspect the existing service state."
+case "$prior_state" in
+    active|activating|reloading) WAS_RUNNING=1 ;;
+esac
+if [[ "$prior_state" != inactive ]]; then
     STOP_REQUESTED=1
     step "Stopping existing $UNIT_NAME"
     systemctl stop "$UNIT_NAME"

@@ -5,7 +5,8 @@ The release installers now treat the stopped-service replacement, configuration 
 - An unresolved `.previous` directory blocks a new upgrade. It is never deleted at the beginning of a retry.
 - A healthy candidate commits the upgrade before the old payload is removed.
 - Linux preserves the prior installed systemd unit and restores it if the update fails; it does not enable automatic startup on a failed fresh installation.
-- Windows stops the replacement Agent and Runner services before attempting rollback. It restores the prior service image path/start mode when changed. Runner ACLs are unchanged.
+- Windows stops replacement Agent and Runner services before attempting rollback. It restores the prior service image path when changed, keeps the existing startup mode, and only enables automatic startup for a verified fresh service. Runner ACLs are unchanged.
+- Both installers serialize upgrades for their fixed service name. Windows stages verified archives in a restricted, randomly named ProgramData directory rather than the interactive user's TEMP.
 - Previous-service restart is not the same as a successful authenticated health check. Verify the running version, API health and game/Runner status before declaring recovery complete.
 - The tray helper and external installer prerequisites are not part of the Agent/Runner payload transaction. The original host may still need manual repair after a failed optional component installation.
 
