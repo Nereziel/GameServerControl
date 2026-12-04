@@ -95,7 +95,7 @@ jobs:
           dotnet publish src/GameServerControl.Agent -c Release -r win-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
           if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
 
   linux-build:
     name: Linux agent + web UI + relay
@@ -240,4 +240,5 @@ jobs:
           dotnet publish src/GameServerControl.Agent -c Release -r linux-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
           if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
+          if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }

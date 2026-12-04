@@ -5,14 +5,31 @@ param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
     [Parameter(Mandatory = $true)][string]$ExpectedVersion,
     [switch]$UpgradeFromV121,
+    [switch]$AsService,
     [ValidateRange(0, 14400)][int]$SoakSeconds = 0
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
-$scratch = Join-Path ([IO.Path]::GetTempPath()) ('gsc-package-smoke-' + [Guid]::NewGuid().ToString('N'))
+# Service creation is only for the disposable GitHub-hosted CI VM. Never
+# install, stop or remove a real user's Agent as part of this test.
+if ($AsService -and (-not $UpgradeFromV121 -or $env:GITHUB_ACTIONS -ne 'true' -or
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+    throw 'Native service rehearsal is restricted to a GitHub-hosted CI upgrade test.'
+}
+$fixtureId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+$scratchBase = if ($AsService -and $IsWindows) { $env:ProgramData }
+    elseif ($AsService) { '/var/lib' } else { [IO.Path]::GetTempPath() }
+$scratch = Join-Path $scratchBase ('gsc-package-smoke-' + $fixtureId)
 $original = Join-Path $scratch 'original'
 $replacement = Join-Path $scratch 'replacement'
+$active = $original
+$svcName = 'GscPackageSmoke' + $fixtureId
+$unitName = "gsc-package-smoke-$fixtureId.service"
+$serviceUser = "gscsmoke$fixtureId"
+$serviceCreated = $false
+$userCreated = $false
+$unitPath = "/etc/systemd/system/$unitName"
 $process = $null
 $baselineVersion = if ($UpgradeFromV121) { '1.2.1' } else { $ExpectedVersion }
 $http = [Net.Http.HttpClient]::new()
@@ -94,7 +111,107 @@ function Assert-Status($Response, [int]$Expected, [string]$Label) {
     }
 }
 
+function Invoke-NativeChecked {
+    param([string]$Program, [string[]]$Arguments)
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Program failed (exit $LASTEXITCODE)." }
+}
+
+function Initialize-ServiceFixture {
+    if ($IsWindows) {
+        if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) { throw 'Fixture service name already exists.' }
+        $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Windows service fixture requires an elevated CI runner.'
+        }
+        # The old executable requires this switch; the separate clean candidate
+        # test already exercises the new default without it.
+        $binaryPath = '"' + (Join-Path $active $executable) + '" --hostBuilder:reloadConfigOnChange=false'
+        New-Service -Name $svcName -BinaryPathName $binaryPath -StartupType Manual | Out-Null
+        $script:serviceCreated = $true
+    } else {
+        if ((& id -u) -ne '0') { throw 'Linux native service test must run as root in the hosted CI VM.' }
+        if (Test-Path -LiteralPath $unitPath) { throw 'Fixture systemd unit already exists.' }
+        Invoke-NativeChecked useradd @('--system', '--user-group', '--no-create-home', '--shell', '/usr/sbin/nologin', $serviceUser)
+        $script:userCreated = $true
+        Invoke-NativeChecked chmod @('711', '--', $scratch)
+        $game = Join-Path $scratch 'games'
+        $backups = Join-Path $scratch 'backups'
+        New-Item -ItemType Directory -Path $game, $backups | Out-Null
+        Invoke-NativeChecked chown @("$($serviceUser):$serviceUser", $game, $backups)
+        # Reuse the production systemd hardening; change only fixture paths,
+        # identity and the baseline's restart-only config flag.
+        $unit = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../deploy/linux/gameservercontrol-agent.service') -Raw
+        $unit = $unit.Replace('User=gsc', "User=$serviceUser").Replace('Group=gsc', "Group=$serviceUser")
+        $unit = $unit.Replace('/opt/gameservercontrol/agent', $active).Replace('/srv/gameservers', $game).Replace('/var/lib/gameservercontrol/backups', $backups)
+        $unit = $unit.Replace("ExecStart=$active/GameServerControl.Agent", "ExecStart=$active/GameServerControl.Agent --hostBuilder:reloadConfigOnChange=false")
+        [IO.File]::WriteAllText($unitPath, $unit)
+        $script:serviceCreated = $true
+        Invoke-NativeChecked systemctl @('daemon-reload')
+    }
+}
+
+function Get-ServiceFixturePid {
+    if ($IsWindows) {
+        return [int](Get-CimInstance Win32_Service -Filter "Name='$svcName'").ProcessId
+    }
+    $value = & systemctl show $unitName --property=MainPID --value
+    if ($LASTEXITCODE -ne 0) { throw 'Could not query fixture systemd MainPID.' }
+    return [int]$value
+}
+
+function Invoke-InstallerHealthGate([string]$Version) {
+    # Exercise the actual installer health gate against the actual OS service.
+    # The independent PID check below additionally binds the response to SCM/systemd.
+    if ($IsWindows) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '../deploy/windows/install.ps1'), [ref]$tokens, [ref]$errors)
+        if ($errors.Count -ne 0) { throw 'Windows installer parse failed.' }
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-AgentUpdateHealth'
+        }, $true)
+        if ($null -eq $definition) { throw 'Installer health gate missing.' }
+        $gate = $definition.Body.GetScriptBlock()
+        return [bool](& $gate -Url ($baseUrl + '/api/health') -Token $healthToken -ExpectedVersion $Version -TimeoutSeconds 20)
+    }
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../deploy/linux/install-from-release.sh') -Raw
+    $match = [regex]::Match($source, '(?ms)^wait_for_agent_health\(\) \{\r?\n.*?^\}\r?$')
+    if (-not $match.Success) { throw 'Linux installer health gate missing.' }
+    $helper = Join-Path $scratch 'service-health.sh'
+    $body = $match.Value + [Environment]::NewLine + 'UNIT_NAME="$1"; tmp_dir="$2"; wait_for_agent_health "$3" "$4" "$5"'
+    [IO.File]::WriteAllText($helper, $body)
+    & bash $helper $unitName $scratch ($baseUrl + '/api/health') $healthToken $Version
+    $code = $LASTEXITCODE
+    if ($code -notin @(0, 1)) { throw "Installer health gate failed unexpectedly ($code)." }
+    return $code -eq 0
+}
+
 function Stop-Agent {
+    if ($AsService) {
+        if ($script:serviceCreated) {
+            if ($IsWindows) {
+                $service = Get-Service -Name $svcName -ErrorAction Stop
+                if ($service.Status -ne 'Stopped') {
+                    Stop-Service -Name $svcName -ErrorAction Stop
+                    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+                }
+            } else {
+                Invoke-NativeChecked systemctl @('stop', $unitName)
+            }
+        }
+        if ($null -ne $script:process) {
+            try {
+                if (-not $script:process.WaitForExit(30000)) { throw 'Fixture service process did not stop.' }
+            } finally {
+                $script:process.Dispose()
+                $script:process = $null
+            }
+        }
+        return
+    }
     if ($null -ne $script:process) {
         try {
             if (-not $script:process.HasExited) { $script:process.Kill($true) }
@@ -109,6 +226,24 @@ function Stop-Agent {
 function Start-Agent([string]$Directory, [string]$Phase, [string]$Version = $ExpectedVersion, [switch]$Baseline) {
     # Installers create this credential only for the scoped health/version gate.
     [IO.File]::WriteAllText((Join-Path $Directory '.update-health-token'), $healthToken)
+    if ($AsService) {
+        if ($Directory -ne $active) { throw 'Native service must always use the same installed directory.' }
+        if ($IsWindows) {
+            Start-Service -Name $svcName -ErrorAction Stop
+            (Get-Service -Name $svcName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        } else {
+            Invoke-NativeChecked chown @('-R', "$($serviceUser):$serviceUser", '--', $active)
+            Invoke-NativeChecked chmod @('700', '--', $active)
+            Invoke-NativeChecked chmod @('600', '--', (Join-Path $active '.update-health-token'))
+            Invoke-NativeChecked systemctl @('start', $unitName)
+        }
+        if (-not (Invoke-InstallerHealthGate $Version)) {
+            throw "Packaged Agent health/version/process identity did not match in $Phase (installer service gate)."
+        }
+        $servicePid = Get-ServiceFixturePid
+        if ($servicePid -le 0) { throw 'Fixture service has no active process.' }
+        $script:process = Get-Process -Id $servicePid -ErrorAction Stop
+    } else {
     $launch = @{
         FilePath = (Join-Path $Directory $executable)
         WorkingDirectory = $Directory
@@ -123,6 +258,7 @@ function Start-Agent([string]$Directory, [string]$Phase, [string]$Version = $Exp
         $launch.ArgumentList = @('--hostBuilder:reloadConfigOnChange=false')
     }
     $script:process = Start-Process @launch
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
     $successes = 0
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -207,6 +343,7 @@ try {
     $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $settings -Encoding utf8
     [IO.File]::WriteAllText((Join-Path $original 'servers.json'), '{"Servers":[]}')
 
+    if ($AsService) { Initialize-ServiceFixture }
     Start-Agent $original 'clean' -Version $baselineVersion -Baseline:$UpgradeFromV121
     Verify-Access
     $created = Invoke-Probe '/api/tokens' $bootstrap 'POST' '{"id":"package-smoke","name":"Package smoke","role":"Admin"}'
@@ -236,6 +373,15 @@ try {
     $preserved = Get-Content -LiteralPath (Join-Path $replacement 'appsettings.json') -Raw | ConvertFrom-Json
     if ($preserved.Agent.ApiToken -ne $envelope) { throw 'Upgrade changed the encrypted bootstrap credential.' }
 
+    if ($AsService) {
+        # The service remains registered with the original executable path.
+        # Swap the payload directories while it is stopped.
+        $previous = Join-Path $scratch 'previous'
+        Move-Item -LiteralPath $original -Destination $previous
+        Move-Item -LiteralPath $replacement -Destination $active
+        $original = $previous
+        $replacement = $active
+    }
     Start-Agent $replacement 'replacement'
     Verify-Access
     Assert-Status (Invoke-Probe '/api/servers' $managed) 200 'Preserved managed Admin credential'
@@ -300,12 +446,28 @@ try {
         Stop-Agent
         Write-Host 'Published v1.2.1 -> candidate upgrade and rejected-candidate payload rollback passed.'
     }
+    if ($AsService) { Write-Host 'Native SCM/systemd service upgrade, installer health gate and rollback passed.' }
     Write-Host "Self-contained Agent ${ExpectedVersion}: clean startup, health/version, Web UI, scoped authentication and replacement-state recovery passed."
 }
 finally {
-    Stop-Agent
-    $http.Dispose()
-    if (Test-Path -LiteralPath $scratch) {
-        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        Stop-Agent
+    } finally {
+        if ($AsService) {
+            if ($script:serviceCreated) {
+                if ($IsWindows) {
+                    Invoke-NativeChecked sc.exe @('delete', $svcName)
+                } else {
+                    Remove-Item -LiteralPath $unitPath -Force -ErrorAction Stop
+                    Invoke-NativeChecked systemctl @('daemon-reload')
+                    & systemctl reset-failed $unitName 2>$null
+                }
+            }
+            if ($script:userCreated) { Invoke-NativeChecked userdel @($serviceUser) }
+        }
+        $http.Dispose()
+        if (Test-Path -LiteralPath $scratch) {
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
