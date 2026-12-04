@@ -85,21 +85,31 @@ function Get-RunnerRevision {
     # Verify a real framed Ping, not just SCM's Running flag.
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
     $cts = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(5))
+    $phase = 'connect'
     try {
         [void]$pipe.ConnectAsync($cts.Token).GetAwaiter().GetResult()
         $request = [Text.Encoding]::UTF8.GetBytes('{"command":"Ping"}')
         $header = [BitConverter]::GetBytes([int]$request.Length)
-        $pipe.Write($header, 0, $header.Length)
-        $pipe.Write($request, 0, $request.Length)
-        $pipe.Flush()
-        [void]$pipe.ReadExactlyAsync($header, 0, 4, $cts.Token).GetAwaiter().GetResult()
+        $phase = 'write request'
+        [void]$pipe.WriteAsync($header, 0, $header.Length, $cts.Token).GetAwaiter().GetResult()
+        [void]$pipe.WriteAsync($request, 0, $request.Length, $cts.Token).GetAwaiter().GetResult()
+        [void]$pipe.FlushAsync($cts.Token).GetAwaiter().GetResult()
+        $phase = 'read response header'
+        # ReadExactlyAsync returns ValueTask. Its awaiter does not guarantee
+        # synchronous blocking on an incomplete IValueTaskSource. Convert it
+        # to a Task before waiting in PowerShell, rather than racing the pipe.
+        [void]$pipe.ReadExactlyAsync($header, 0, 4, $cts.Token).AsTask().GetAwaiter().GetResult()
         $length = [BitConverter]::ToInt32($header, 0)
         if ($length -le 0 -or $length -gt 524288) { throw 'Invalid Runner frame length.' }
+        $phase = 'read response payload'
         $buffer = [byte[]]::new($length)
-        [void]$pipe.ReadExactlyAsync($buffer, 0, $length, $cts.Token).GetAwaiter().GetResult()
+        [void]$pipe.ReadExactlyAsync($buffer, 0, $length, $cts.Token).AsTask().GetAwaiter().GetResult()
+        $phase = 'validate Ping response'
         $reply = [Text.Encoding]::UTF8.GetString($buffer) | ConvertFrom-Json
         if (-not $reply.ok -or $reply.manifestRevision -notmatch '^[0-9a-f]{64}$') { throw 'Runner Ping failed.' }
         return $reply.manifestRevision
+    } catch {
+        throw "Runner IPC fixture failed during $($phase): $($_.Exception.GetBaseException().Message)"
     } finally { $cts.Dispose(); $pipe.Dispose() }
 }
 function Assert-Services([string]$ExpectedRevision = '') {
