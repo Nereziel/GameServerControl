@@ -67,12 +67,37 @@ public sealed class WindowsUpdaterPathSecurityTests
             var safeFileDacl = helper.GetAccessControl(access).GetSecurityDescriptorSddlForm(access);
             var safeRootDacl = rootInfo.GetAccessControl(access).GetSecurityDescriptorSddlForm(access);
 
+            // Windows may add the auto-inherited (AI) descriptor flag when
+            // persisting a restored DACL. Compare the actual ordered ACEs,
+            // including inheritance flags and rights, and the protection bit
+            // rather than requiring identical SDDL serialization.
+            static void AssertSameDacl(string expectedSddl, FileSystemSecurity actualSecurity)
+            {
+                var expected = new RawSecurityDescriptor(expectedSddl);
+                var actual = new RawSecurityDescriptor(actualSecurity.GetSecurityDescriptorBinaryForm(), 0);
+                const ControlFlags relevantFlags = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected;
+                Assert.Equal(expected.ControlFlags & relevantFlags, actual.ControlFlags & relevantFlags);
+                var expectedAcl = expected.DiscretionaryAcl;
+                var actualAcl = actual.DiscretionaryAcl;
+                Assert.NotNull(expectedAcl);
+                Assert.NotNull(actualAcl);
+                Assert.Equal(expectedAcl.Count, actualAcl.Count);
+                for (var i = 0; i < expectedAcl.Count; i++)
+                {
+                    var expectedAce = new byte[expectedAcl[i].BinaryLength];
+                    var actualAce = new byte[actualAcl[i].BinaryLength];
+                    expectedAcl[i].GetBinaryForm(expectedAce, 0);
+                    actualAcl[i].GetBinaryForm(actualAce, 0);
+                    Assert.Equal(Convert.ToHexString(expectedAce), Convert.ToHexString(actualAce));
+                }
+            }
+
             void RestoreFileDacl()
             {
                 var restored = helper.GetAccessControl(access);
                 restored.SetSecurityDescriptorSddlForm(safeFileDacl, access);
                 helper.SetAccessControl(restored);
-                Assert.Equal(safeFileDacl, helper.GetAccessControl(access).GetSecurityDescriptorSddlForm(access));
+                AssertSameDacl(safeFileDacl, helper.GetAccessControl(access));
                 Assert.True(WindowsUpdaterPathSecurity.TryValidate(helper.FullName, out var restoreError), restoreError);
             }
 
@@ -81,7 +106,7 @@ public sealed class WindowsUpdaterPathSecurityTests
                 var restored = rootInfo.GetAccessControl(access);
                 restored.SetSecurityDescriptorSddlForm(safeRootDacl, access);
                 rootInfo.SetAccessControl(restored);
-                Assert.Equal(safeRootDacl, rootInfo.GetAccessControl(access).GetSecurityDescriptorSddlForm(access));
+                AssertSameDacl(safeRootDacl, rootInfo.GetAccessControl(access));
                 Assert.True(WindowsUpdaterPathSecurity.TryValidate(helper.FullName, out var restoreError), restoreError);
             }
 
