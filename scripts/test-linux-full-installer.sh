@@ -183,3 +183,67 @@ rm -- "$active.previous/fixture"
 rmdir -- "$active.previous"
 assert_restored
 echo 'Complete Linux installer rehearsal passed.'
+
+
+# Reuse the actual installed service for the source-build transaction. The
+# build itself is already covered by CI. Substitute dotnet publish output
+# with the same tested candidate and deliberately inject failures.
+cat > "$scratch/bin/dotnet" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+    --list-sdks) echo '10.0.100 [/fixture/sdk]' ;;
+    msbuild) echo "$GSC_FIXTURE_SOURCE_VERSION" ;;
+    publish)
+        shift
+        out=""
+        while (($#)); do
+            if [[ "$1" == -o ]]; then out="$2"; shift 2; else shift; fi
+        done
+        [[ -n "$out" && -d "$out" ]]
+        if [[ "$GSC_FIXTURE_SOURCE_MODE" == build-failure ]]; then exit 1; fi
+        cp -a -- "$GSC_FIXTURE_SOURCE_PAYLOAD/." "$out/"
+        ;;
+    *) exit 1 ;;
+esac
+SH
+chmod 700 "$scratch/bin/dotnet"
+run_source_install() {
+    local mode="$1" source_version="$version"
+    [[ "$mode" != wrong ]] || source_version=9999.9999.9999
+    env PATH="$scratch/bin:$PATH" INSTALL_DIR="$active" SERVICE_USER=gsc \
+        GAME_ROOT="$games" BACKUP_ROOT="$backups/backups" \
+        GSC_FIXTURE_SOURCE_VERSION="$source_version" GSC_FIXTURE_SOURCE_MODE="$mode" \
+        GSC_FIXTURE_SOURCE_PAYLOAD="$scratch/payload" \
+        bash "$repo_root/deploy/linux/install.sh"
+}
+
+pid_before="$(systemctl show "$unit" --property=MainPID --value)"
+if run_source_install build-failure; then
+    echo 'Failed source build was incorrectly accepted.' >&2; exit 1
+fi
+[[ "$(systemctl show "$unit" --property=MainPID --value)" == "$pid_before" ]]
+assert_restored
+echo 'Source installer: build failure leaves the original service running.'
+
+# Reject a symlink during state copy before moving the original payload.
+ln -s -- "$scratch/original-config" "$active/agent.pfx"
+if run_source_install good; then
+    echo 'Source installer accepted unsafe state.' >&2; exit 1
+fi
+[[ -L "$active/agent.pfx" ]]
+rm -- "$active/agent.pfx"
+assert_restored
+echo 'Source installer: failed state copy retains and restarts the original service.'
+
+run_source_install good
+assert_restored
+echo 'Source installer: successful upgrade preserves credentials and backups.'
+
+if run_source_install wrong; then
+    echo 'Wrong-version source candidate was incorrectly accepted.' >&2; exit 1
+fi
+assert_restored
+failed_payloads=("$active".failed-*)
+[[ "${#failed_payloads[@]}" -eq 3 ]]
+echo 'Source installer: authenticated health failure restores original service and retains failed payload.'
