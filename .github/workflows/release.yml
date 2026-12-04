@@ -241,7 +241,9 @@ jobs:
 
       - name: Exercise packaged Windows Agent
         shell: pwsh
-        run: ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+        run: |
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-windows -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120
 
       - name: Zip Windows packages
         shell: pwsh
@@ -308,7 +310,9 @@ jobs:
 
       - name: Exercise packaged Linux Agent
         shell: pwsh
-        run: ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+        run: |
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}'
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-linux -ExpectedVersion '${{ needs.prepare.outputs.version }}' -UpgradeFromV121 -SoakSeconds 120
 
       - name: Stage deploy artifacts
         run: |

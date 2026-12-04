@@ -1,0 +1,47 @@
+name: Agent soak test
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Duration in seconds (120-14400)
+        required: true
+        default: '1800'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: windows-latest
+            rid: win-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 275
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish and run isolated previous-release upgrade and soak
+        shell: pwsh
+        env:
+          SOAK_SECONDS: ${{ inputs.seconds }}
+          RID: ${{ matrix.rid }}
+        run: |
+          $seconds = 0
+          if (-not [int]::TryParse($env:SOAK_SECONDS, [ref]$seconds) -or $seconds -lt 120 -or $seconds -gt 14400) {
+            throw 'Soak duration must be between 120 and 14400 seconds.'
+          }
+          $version = (node scripts/version.mjs current | Out-String).Trim()
+          dotnet publish src/GameServerControl.Agent -c Release -r $env:RID --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-soak
+          if ($LASTEXITCODE -ne 0) { throw 'Agent publish failed.' }
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-soak -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds $seconds
