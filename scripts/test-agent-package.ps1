@@ -29,6 +29,11 @@ function Copy-Payload([string]$Destination) {
             throw "Published Agent package is missing $required"
         }
     }
+    if (-not $IsWindows) {
+        # PowerShell copies may differ in their treatment of executable bits.
+        & chmod u+x -- (Join-Path $Destination $executable)
+        if ($LASTEXITCODE -ne 0) { throw 'Could not make copied Agent executable.' }
+    }
 }
 
 function Invoke-Probe([string]$Path, [string]$Token = '', [string]$Method = 'GET', [string]$Body = '') {
@@ -188,7 +193,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $replacement '.update-health-token') -Force
     Assert-Status (Invoke-Probe '/api/health' $healthToken) 401 'Revoked update-health credential'
     Stop-Agent
-    Write-Host "Self-contained Agent $ExpectedVersion: clean startup, health/version, Web UI, scoped authentication and replacement-state recovery passed."
+    Write-Host "Self-contained Agent ${ExpectedVersion}: clean startup, health/version, Web UI, scoped authentication and replacement-state recovery passed."
 }
 finally {
     Stop-Agent
