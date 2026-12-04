@@ -127,7 +127,7 @@ C:\GameServerControl\Agent\appsettings.json
 
 ### Editing protected Windows configuration
 
-The Agent runs as LocalSystem. Its configuration and executable directory must not be writable by ordinary accounts; DPAPI machine scope alone does not provide per-user isolation. An unelevated editor can receive Access denied even if the signed-in user belongs to Administrators. To edit an existing installation without weakening permissions, open **PowerShell as Administrator** and run:
+The Agent runs as LocalSystem. Its configuration and executable directory must not be writable by ordinary accounts; DPAPI machine scope alone does not provide per-user isolation. An unelevated editor can receive Access denied even if the signed-in user belongs to Administrators. Use the tray menu **Edit Agent configuration (Administrator)…** and approve UAC. Alternatively, open **PowerShell as Administrator** and run:
 
 ```powershell
 notepad.exe 'C:\GameServerControl\Agent\appsettings.json'
@@ -135,7 +135,7 @@ notepad.exe 'C:\GameServerControl\Agent\appsettings.json'
 
 Restart the Agent after editing appsettings.json. The file is intentionally not hot-reloaded, because the persisted encrypted secret envelopes must not replace the running process's decrypted configuration.
 
-Use your actual installation path if customized. Do not grant `Users` or `Everyone` recursive access or take ownership of the entire directory merely to edit this file. Keep a protected backup of the configuration before editing. The same restriction applies to Agent backups; the per-server Runner ACLs are separate and must not be modified.
+Use your actual installation path if customized. Do not grant `Users` or `Everyone` recursive access or take ownership of the entire directory merely to edit this file. Keep a protected backup of the configuration before editing. The same restriction applies to Agent backups; the per-server Runner ACLs are separate and must not be modified. On upgrades, the installer inspects existing Agent ACLs and preserves compliant descriptors (SYSTEM/Administrators full access, trusted ownership and safe inheritance). It repairs individual unsafe entries rather than recursively stripping all ACLs on every upgrade. Explicit grants to other accounts on privileged Agent files are not retained, and reparse points are rejected. If verification fails, the installer stops rather than widening access.
 
 ## Linux install
 

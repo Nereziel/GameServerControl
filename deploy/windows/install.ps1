@@ -83,16 +83,84 @@ function Set-AgentDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
 
-    # Stable well-known SIDs avoid localized account-name issues. The managed service runs
-    # as LocalSystem, so these correspond to SYSTEM:(OI)(CI)F and
-    # BUILTIN\Administrators:(OI)(CI)F and are inherited by secret state files.
-    # /inheritance:r removes inherited file ACEs. Inheritable (OI)(CI) grants alone
-    # do not guarantee effective access on existing files after /T; explicitly grant
-    # SYSTEM and Administrators access on each descendant too.
-    $aclOutput = & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /C 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Failed to restrict Agent directory ACL: $($aclOutput -join ' | ')" }
-    $fileAclOutput = & icacls.exe $Path /grant '*S-1-5-18:F' '*S-1-5-32-544:F' /T /C 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Failed to grant Agent file access to SYSTEM and Administrators: $($fileAclOutput -join ' | ')" }
+    # The privileged Agent must not load binaries or configuration writable by
+    # an unelevated account. Machine-scope DPAPI is not per-user isolation.
+    # Equivalent grants: SYSTEM:(OI)(CI)F and BUILTIN\Administrators:(OI)(CI)F.
+    # Inspect existing ACLs first; never rewrite a descriptor already satisfying
+    # this boundary. Do not recursively strip safe inheritance on every upgrade.
+    $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $trusted = @($system.Value, $admins.Value)
+    $full = [long][System.Security.AccessControl.FileSystemRights]::FullControl
+    $both = [System.Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [System.Security.AccessControl.InheritanceFlags]::ContainerInherit
+
+    function Test-AgentItemAcl {
+        param($Item, $Acl)
+        if ($Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            # An arbitrary owner could rewrite the DACL even without a write ACE.
+            return $false
+        }
+        $effective = @{}
+        $inheritable = @{}
+        foreach ($sid in $trusted) { $effective[$sid] = 0L; $inheritable[$sid] = 0L }
+        foreach ($rule in $Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            $sid = $rule.IdentityReference.Value
+            if ($sid -notin $trusted -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                return $false
+            }
+            if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) {
+                $effective[$sid] = $effective[$sid] -bor [long]$rule.FileSystemRights
+            }
+            if (($rule.InheritanceFlags -band $both) -eq $both -and
+                ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -eq 0) {
+                $inheritable[$sid] = $inheritable[$sid] -bor [long]$rule.FileSystemRights
+            }
+        }
+        foreach ($sid in $trusted) {
+            if (($effective[$sid] -band $full) -ne $full) { return $false }
+            if ($Item.PSIsContainer -and ($inheritable[$sid] -band $full) -ne $full) { return $false }
+        }
+        return $true
+    }
+
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($Path)
+    $repaired = 0
+    while ($pending.Count -gt 0) {
+        $item = Get-Item -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to traverse a reparse point in the privileged Agent payload: $($item.FullName)"
+        }
+        $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
+        if (-not (Test-AgentItemAcl $item $acl)) {
+            # Repair only a noncompliant object, not the entire subtree.
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+                $acl.RemoveAccessRuleSpecific($rule)
+            }
+            $acl.SetOwner($admins)
+            $inherit = if ($item.PSIsContainer) { $both } else { [System.Security.AccessControl.InheritanceFlags]::None }
+            foreach ($identity in @($system, $admins)) {
+                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $identity, [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    $inherit, [System.Security.AccessControl.PropagationFlags]::None,
+                    [System.Security.AccessControl.AccessControlType]::Allow)
+                $acl.AddAccessRule($rule)
+            }
+            Set-Acl -LiteralPath $item.FullName -AclObject $acl -ErrorAction Stop
+            $verified = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
+            if (-not (Test-AgentItemAcl $item $verified)) {
+                throw "Could not verify restricted Agent permissions: $($item.FullName)"
+            }
+            $repaired++
+        }
+        if ($item.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)) {
+                $pending.Push($child.FullName)
+            }
+        }
+    }
+    if ($repaired -gt 0) { Write-Host "    -- Secured $repaired noncompliant Agent ACL(s)." }
 }
 
 # Copy only known committed state, not the old binaries or arbitrary directory contents.

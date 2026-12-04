@@ -87,6 +87,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var openItem = new ToolStripMenuItem("Open administration", null, (_, _) => OpenAdministration());
         var tokenItem = new ToolStripMenuItem("Copy Agent API token", null, (_, _) => CopyAgentToken(_installRoot, allowElevation: true));
         var manageTokensItem = new ToolStripMenuItem("Manage API tokens…", null, (_, _) => OpenAdministration(manageTokens: true));
+        var editConfigItem = new ToolStripMenuItem("Edit Agent configuration (Administrator)…", null, (_, _) => EditAgentConfiguration())
+        {
+            ToolTipText = "Requires administrator approval. Restart the Agent after saving."
+        };
         openItem.Font = new Font(openItem.Font, FontStyle.Bold);
 
         _startItem = new ToolStripMenuItem("Start Agent", null, (_, _) => RunServiceAction("start"));
@@ -105,6 +109,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             openItem,
             tokenItem,
             manageTokensItem,
+            editConfigItem,
             new ToolStripSeparator(),
             _startItem,
             _stopItem,
@@ -151,6 +156,29 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch (Exception ex)
         {
             ShowBalloon("Could not open administration", ex.Message, ToolTipIcon.Error);
+        }
+    }
+
+    private void EditAgentConfiguration()
+    {
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "notepad.exe"),
+                UseShellExecute = true,
+                Verb = "runas"
+            };
+            start.ArgumentList.Add(Path.Combine(_installRoot, "Agent", "appsettings.json"));
+            Process.Start(start);
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            ShowBalloon("Action cancelled", "Administrator approval was cancelled.", ToolTipIcon.Info);
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon("Could not open elevated editor", ex.Message, ToolTipIcon.Error);
         }
     }
 
