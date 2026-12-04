@@ -304,6 +304,12 @@ if [[ -d "$INSTALL_DIR" ]] && [[ -f "$INSTALL_DIR/GameServerControl.Agent" ]]; t
 elif [[ -d "$INSTALL_DIR" ]]; then
     rmdir -- "$INSTALL_DIR"
 fi
+# A missing parent created by mkdir -p under umask 077 would be root-only,
+# so the dedicated service account could not traverse to its own payload.
+install_parent="$(dirname -- "$INSTALL_DIR")"
+if [[ ! -e "$install_parent" ]]; then
+    install -d -m 755 -- "$install_parent"
+fi
 mkdir -p "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 tar -xzf "$tmp_dir/agent.tar.gz" -C "$INSTALL_DIR"
@@ -343,6 +349,9 @@ fi
 # The shipped hardened unit requires these paths to exist. Create only
 # missing defaults; do not recursively reset ownership of installed games
 # or backups on upgrades.
+runuser -u "$SERVICE_USER" -- test -x "$install_parent" ||
+    fail "Service account cannot traverse $install_parent. Existing ownership/permissions were not changed."
+
 step "Preparing default game and backup roots"
 if [[ ! -e /var/lib/gameservercontrol ]]; then
     install -d -m 755 -- /var/lib/gameservercontrol
