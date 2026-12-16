@@ -163,6 +163,11 @@ public sealed class ServerDeletionService
         try
         {
             await _removal.PrepareAsync(id, ct);
+            // Recheck after backup and scheduled-task cleanup, while the Windows
+            // Runner can still answer process queries. Do not query it after
+            // deprovisioning: that would fail or attempt to provision it again.
+            if (!recoverMetadataOnly && await VerifyStillStoppedAsync(def, backupCreated, ct) is { } beforeCleanup)
+                return beforeCleanup;
             if (_runners.Supports(def))
             {
                 var cleanup = await _runners.DeprovisionAsync(def, ct);
@@ -173,6 +178,11 @@ public sealed class ServerDeletionService
             // Stage Relay removal before irreversible filesystem or registry work.
             // Failed remote deletes are persisted for automatic retry.
             relayRemoved = await _removal.StageRelayAsync(id, ct);
+            // Linux process discovery does not depend on Runner state. Recheck
+            // after potentially slow Relay cleanup, before committing deletion.
+            if (!recoverMetadataOnly && OperatingSystem.IsLinux() &&
+                await VerifyStillStoppedAsync(def, backupCreated, ct) is { } beforeCommit)
+                return beforeCommit;
             ct.ThrowIfCancellationRequested();
 
             if (!_store.CommitPermanentDeletion(def, deleteRoot, backupCreated, recoverMetadataOnly,
@@ -229,6 +239,17 @@ public sealed class ServerDeletionService
                 ? "Server stopped, final backup created, server folder deleted, and definition removed."
                 : "Server stopped, server folder deleted, and definition removed.",
             deleteRoot, backupCreated);
+    }
+
+    private async Task<DeleteServerResult?> VerifyStillStoppedAsync(ServerDef def, bool backupCreated, CancellationToken ct)
+    {
+        var (ok, pid) = await _local.ObserveProcessAsync(def, ct);
+        ct.ThrowIfCancellationRequested();
+        if (!ok)
+            return new(false, "stop_unverified", "Could not reverify that the game process is stopped. No files were deleted.", BackupCreated: backupCreated);
+        if (pid is not null)
+            return new(false, "still_running", $"Server process restarted (PID {pid}). No files were deleted.", BackupCreated: backupCreated);
+        return null;
     }
 
     private bool TryValidateDeleteRoot(ServerDef def, out string deleteRoot, out string? error, bool allowMissingJavaExecutable = false)
