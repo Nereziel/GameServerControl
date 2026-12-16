@@ -20,11 +20,11 @@ assert.match(host, /_cleanExitObserved/, 'Clean process exits must not trigger c
 assert.match(worker, /TimeSpan.FromMinutes\(10\)/, 'Crash retry budget must reset after sustained uptime');
 assert.match(manager, /startMode = enabled \? "auto" : "demand"/, 'Windows service must start after boot when enabled');
 
-assert.match(backup, /CreatePreUpdateAsync/, 'Backups must have a dedicated pre-update path');
-assert.match(backup, /requireComplete: true/, 'Pre-update backup must not silently skip files');
-assert.match(backup, /GetSaveTargets\(def, requireAnyExisting: true\)/, 'Missing save folders must block update');
-assert.match(orch, /_backups\.CreatePreUpdateAsync\(id, ct\)/, 'Game update must create a backup');
-assert.match(orch, /if \(!preUpdate\.Success\)/, 'Failed backup must block update');
+assert.match(backup, /CreatePreUpdateAsync/, 'Permanent deletion must retain its complete safety-backup path');
+assert.match(backup, /requireComplete: true/, 'Safety backup must not silently skip files');
+assert.match(backup, /GetSaveTargets\(def, requireAnyExisting: true\)/, 'Missing save folders must block a requested complete backup');
+assert.doesNotMatch(orch, /_backups\.CreatePreUpdateAsync\(/, 'Game updates must not require or create a safety backup');
+assert.match(orch, /Stop the game server before updating it/, 'Running games must still block updates');
 
 for (const code of ['GSC-INSTALL-STEAM', 'GSC-INSTALL-EXE', 'GSC-INSTALL-REGISTER',
   'GSC-INSTALL-ACCESS', 'GSC-INSTALL-PATH', 'GSC-INSTALL-IO']) {
@@ -45,4 +45,4 @@ assert.match(extraLinux, /ProcessCleanupScope\.IsOwnedLinuxExtra/, 'Linux cleanu
 assert.match(extraLinux, /shared with another server/, 'Linux cleanup must refuse shared working directories');
 assert.match(orch, /if \(!stopped\)/, 'Failed primary stop must not proceed to extra process cleanup');
 
-console.log('Recovery, boot autostart, pre-update backup and diagnostics contracts OK.');
+console.log('Recovery, boot autostart, independent backup/update and diagnostics contracts OK.');
