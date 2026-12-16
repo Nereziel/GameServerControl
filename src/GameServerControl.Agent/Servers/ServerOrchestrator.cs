@@ -553,12 +553,8 @@ public sealed class ServerOrchestrator
                     return Fail("The guest game process must be confirmed stopped before updating.");
             }
 
-            _updateConsole.Write(id, "Creating required pre-update safety backup…");
-            var preUpdate = await _backups.CreatePreUpdateAsync(id, ct);
-            if (!preUpdate.Success)
-                return Fail("Update cancelled: pre-update backup failed: " + preUpdate.Message);
-            _updateConsole.Write(id, "Pre-update backup completed.");
-            await LogAsync(id, "backup", preUpdate.Message);
+            // Updates do not create or require a backup. Operators can back up
+            // separately; process-state and lifecycle checks remain mandatory.
 
             if (def.HostingMode == HostingMode.BareMetal)
             {

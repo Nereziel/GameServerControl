@@ -857,7 +857,7 @@ function renderServerUpdates(def, body) {
     </div>
     <div class="tiny muted">${up ? 'Stop this server before starting the update.' :
       busy ? 'Another server operation is in progress.' :
-      'A pre-update safety backup is required. The game must remain stopped while SteamCMD updates its files.'}</div>
+      (globalThis.GSC_I18N?.t('The game must remain stopped during the update. Create a backup separately if needed.') || 'The game must remain stopped during the update. Create a backup separately if needed.')}</div>
   </section>
   <section class="sw-section">
     <div class="sw-section-heading"><h3 data-gsc-i18n="SteamCMD update console">SteamCMD update console</h3>
@@ -870,7 +870,7 @@ function renderServerUpdates(def, body) {
   </section>
   <section class="sw-section">
     <div class="sw-section-heading"><h3 data-gsc-i18n="Automatic updates on lifecycle actions">Automatic updates on lifecycle actions</h3></div>
-    <div class="tiny muted" data-gsc-i18n="SteamCMD runs before Start or Restart only when the matching option is enabled. A failed backup or update prevents the server from starting.">SteamCMD runs before Start or Restart only when the matching option is enabled. A failed backup or update prevents the server from starting.</div>
+    <div class="tiny muted" data-gsc-i18n="SteamCMD runs before Start or Restart only when the matching option is enabled. A failed update prevents the server from starting. No automatic backup is created.">SteamCMD runs before Start or Restart only when the matching option is enabled. A failed update prevents the server from starting. No automatic backup is created.</div>
     <div class="checkrow"><input id="swAutoUpdateOnStart" type="checkbox" ${def.autoUpdateOnStart ? 'checked' : ''} ${supported && admin ? '' : 'disabled'}><label for="swAutoUpdateOnStart" data-gsc-i18n="Auto-update on Start">Auto-update on Start</label></div>
     <div class="checkrow"><input id="swAutoUpdateOnRestart" type="checkbox" ${def.autoUpdateOnRestart ? 'checked' : ''} ${supported && admin ? '' : 'disabled'}><label for="swAutoUpdateOnRestart" data-gsc-i18n="Auto-update on Restart">Auto-update on Restart</label></div>
     <div class="sw-toolbar"><button class="btn primary" type="button" ${supported && admin ? '' : 'disabled'} ${uiAction('serverWorkspaceSaveAutoUpdate',[def.id])} data-gsc-i18n="Save auto-update preferences">Save auto-update preferences</button>
@@ -910,7 +910,7 @@ async function renderServerSchedule(def, body) {
     <div class="field"><label for="swRestartHour" data-gsc-i18n="Hour (0–23)">Hour (0–23)</label><input id="swRestartHour" type="number" min="0" max="23" value="${schedule.dailyRestartHour ?? 5}" ${disabled}></div>
   </section>
   <section class="sw-section"><h3 data-gsc-i18n="Weekly game update">Weekly game update</h3>
-    <div class="tiny muted" data-gsc-i18n="Runs the scheduled update task, not a manual update. SteamCMD updates require the game process to be stopped and a successful pre-update backup.">Runs the scheduled update task, not a manual update. SteamCMD updates require the game process to be stopped and a successful pre-update backup.</div>
+    <div class="tiny muted" data-gsc-i18n="Runs the scheduled update task, not a manual update. SteamCMD requires the game process to be stopped. No automatic backup is created.">Runs the scheduled update task, not a manual update. SteamCMD requires the game process to be stopped. No automatic backup is created.</div>
     <div class="checkrow"><input id="swUpdate" type="checkbox" ${schedule.weeklyUpdateEnabled ? 'checked' : ''} ${disabled}><label for="swUpdate" data-gsc-i18n="Enable weekly updates">Enable weekly updates</label></div>
     <div class="formgrid"><div class="field"><label for="swDay" data-gsc-i18n="Day">Day</label><select id="swDay" ${disabled}>${days.map(day => `<option ${day === (schedule.weeklyUpdateDay || 'Wednesday') ? 'selected' : ''}>${day}</option>`).join('')}</select></div>
     <div class="field"><label for="swUpdateHour" data-gsc-i18n="Hour (0–23)">Hour (0–23)</label><input id="swUpdateHour" type="number" min="0" max="23" value="${schedule.weeklyUpdateHour ?? 4}" ${disabled}></div></div>
