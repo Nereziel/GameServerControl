@@ -53,11 +53,11 @@ The **Agent soak test** workflow runs a ten-minute native-service workload for c
 
 ## Windows install / update
 
-Open **PowerShell as Administrator**. Download `GameServerControl-Install-Windows.ps1` and `SHA256SUMS` from the **same versioned [GitHub Release](https://github.com/Nereziel/GameServerControl/releases/latest)**, then verify the downloaded installer's SHA-256 before execution. Do not pipe mutable `main` branch script text directly into `iex`.
+Open ordinary **PowerShell**. The installer asks for administrator approval (UAC) automatically before modifying Windows services. Download `GameServerControl-Install-Windows.ps1` and `SHA256SUMS` from the **same versioned [GitHub Release](https://github.com/Nereziel/GameServerControl/releases/latest)**, then verify the downloaded installer's SHA-256 before execution. Do not pipe mutable `main` branch script text directly into `iex`.
 
-The version-pinned bootstrap is also published as `GameServerControl-Bootstrap-Windows.ps1` in releases and included in the checksum manifest. If you use it, verify its SHA-256 in the same way before executing it with `powershell.exe -File`. The installer preserves existing Agent configuration.
+The version-pinned bootstrap is also published as `GameServerControl-Bootstrap-Windows.ps1` in releases and included in the checksum manifest. If you use it, verify its SHA-256 in the same way before executing it with `.\GameServerControl-Bootstrap-Windows.ps1`. The installer preserves existing Agent configuration.
 
-Run the following in the directory containing the release installer and checksum manifest. Replace the example tag with the tag of the release you downloaded:
+Run the following in the directory containing the release installer and checksum manifest. The installer selects the latest release by default:
 
 ```powershell
 $line = Get-Content .\SHA256SUMS | Where-Object { $_ -match 'GameServerControl-Install-Windows\.ps1$' } | Select-Object -First 1
@@ -65,9 +65,11 @@ if (-not $line) { throw 'Installer hash is missing from SHA256SUMS.' }
 $expected = ($line -split '\s+')[0].ToLowerInvariant()
 $actual = (Get-FileHash .\GameServerControl-Install-Windows.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -ne $expected) { throw 'Installer SHA-256 mismatch.' }
-$env:GSC_VERSION = 'v1.2.3' # Replace with the downloaded release tag.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\GameServerControl-Install-Windows.ps1
+Unblock-File -LiteralPath .\GameServerControl-Install-Windows.ps1
+.\GameServerControl-Install-Windows.ps1
 ```
+
+If your execution policy still blocks the verified script, use `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force` in this PowerShell window only. No machine-wide policy change is required. Existing `GSC_VERSION` overrides still pin the selected release; remove the variable to use the latest release.
 
 Do not run installation scripts from the mutable `main` branch through `iex`. Release artifacts are tied to a versioned tag and a SHA-256 manifest. A checksum from the same release provides integrity checking; the GitHub release itself must also be trusted.
 
