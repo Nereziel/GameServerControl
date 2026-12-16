@@ -8,20 +8,24 @@ namespace GameServerControl.Agent.Servers;
 /// depot manifest. Only fresh content-log evidence from the current update and
 /// the matching installed depot permit moving the local ACF aside.
 /// </summary>
-internal sealed class SteamCmdManifestRecovery : IDisposable
+internal sealed class SteamCmdManifestRecovery
 {
     private const int MaxLogBytes = 512 * 1024;
     private const int MaxAcfBytes = 128 * 1024;
-    private readonly FileStream _log;
+    private readonly string _logPath;
     private readonly long _offset;
+    private readonly byte[] _previousTail;
     private readonly string _acf;
     private readonly string _appId;
     private readonly string _installDir;
 
-    private SteamCmdManifestRecovery(FileStream log, string acf, string appId, string installDir)
+    private SteamCmdManifestRecovery(string logPath, FileStream log, string acf, string appId, string installDir)
     {
-        _log = log;
+        _logPath = logPath;
         _offset = log.Length;
+        _previousTail = new byte[(int)Math.Min(_offset, 256)];
+        log.Position = _offset - _previousTail.Length;
+        log.ReadExactly(_previousTail);
         _acf = acf;
         _appId = appId;
         _installDir = installDir;
@@ -39,7 +43,6 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
     public static SteamCmdManifestRecovery? Capture(string exe, string installDir, string appId)
     {
         if (!Regex.IsMatch(appId, @"\A[0-9]{1,10}\z")) return null;
-        FileStream? stream = null;
         try
         {
             installDir = Path.GetFullPath(installDir);
@@ -47,28 +50,31 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
             var log = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(exe))!, "logs", "content_log.txt");
             if (!File.Exists(acf) || !IsOrdinaryPath(acf) || !File.Exists(log) || !IsOrdinaryPath(log))
                 return null;
-            stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var snapshot = new SteamCmdManifestRecovery(stream, acf, appId, installDir);
-            stream = null;
-            return snapshot;
+            using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return new SteamCmdManifestRecovery(log, stream, acf, appId, installDir);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return null;
         }
-        finally { stream?.Dispose(); }
     }
 
     public string? TryBackup(Action<string> onLine)
     {
         try
         {
-            // If Steam rotated or truncated its log, do not infer anything from old records.
-            var length = _log.Length - _offset;
+            // Never hold the content log open while SteamCMD runs. Verify continuity
+            // of the previous tail so rotated/truncated logs fail closed.
+            if (!File.Exists(_logPath) || !IsOrdinaryPath(_logPath)) return null;
+            using var log = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = log.Length - _offset;
             if (length <= 0 || length > MaxLogBytes) return null;
-            _log.Position = _offset;
+            log.Position = _offset - _previousTail.Length;
+            var previousTail = new byte[_previousTail.Length];
+            log.ReadExactly(previousTail);
+            if (!previousTail.AsSpan().SequenceEqual(_previousTail)) return null;
             var fresh = new byte[(int)length];
-            _log.ReadExactly(fresh);
+            log.ReadExactly(fresh);
             var lines = Encoding.UTF8.GetString(fresh).Split('\n');
 
             if (!File.Exists(_acf) || !IsOrdinaryPath(_acf) || new FileInfo(_acf).Length > MaxAcfBytes)
@@ -107,7 +113,6 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
 
                 var backup = _acf + ".bak-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N");
                 File.Move(_acf, backup);
-                onLine($"Steam denied access to installed depot {denied.Groups[2].Value} manifest {denied.Groups[3].Value}. Saved {Path.GetFileName(backup)}; retrying with fresh installation metadata. Game validation may download additional files.");
                 return backup;
             }
         }
@@ -138,5 +143,4 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
         }
     }
 
-    public void Dispose() => _log.Dispose();
 }
