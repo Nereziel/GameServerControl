@@ -4,6 +4,8 @@ using System.Text.Json;
 using GameServerControl.Agent.Servers;
 using GameServerControl.Shared;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace GameServerControl.Agent.IntegrationTests;
@@ -73,6 +75,50 @@ public sealed class AutomaticGameUpdateTests
         Assert.Equal(HttpStatusCode.OK, allowedConsole.StatusCode);
         var text = await allowedConsole.Content.ReadAsStringAsync();
         Assert.DoesNotContain("rcon-secret", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Game_update_succeeds_without_save_directories_or_backup()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var factory = new AgentTestFactory(alphaUsesLogProfile: true);
+        var steam = Path.Combine(factory.TempRoot, "fake-steamcmd.sh");
+        var backupRoot = Path.Combine(factory.TempRoot, "update-backups");
+        // Local executable fixture: never contact Steam or download a game.
+        await File.WriteAllTextAsync(steam, "#!/bin/sh\n" +
+            "echo \"Success! App '896660' fully installed.\"\n");
+        File.SetUnixFileMode(steam, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var app = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, config) =>
+                config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Agent:SteamCmdPath"] = steam,
+                    ["Agent:BackupRoot"] = backupRoot,
+                    ["Agent:OffsiteBackupRoot"] = "",
+                    ["Agent:DisableStatusMonitoring"] = "true"
+                })));
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", AgentTestFactory.AdminToken);
+        var registry = app.Services.GetRequiredService<ServerRegistry>();
+        var store = app.Services.GetRequiredService<ServerStore>();
+        var original = registry.Get("alpha")!;
+        var exe = Path.Combine(original.GuestWorkingDir, "gsc" + Guid.NewGuid().ToString("N")[..10]);
+        await File.WriteAllTextAsync(exe, "fixture only");
+        var def = store.Update(original.Id, original with
+        {
+            GuestExePath = exe, SaveDirs = [], DiscordWebhookUrl = null
+        });
+
+        using var response = await client.PostAsync("/api/servers/alpha/update", null);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, text);
+        var result = await response.Content.ReadFromJsonAsync<ActionResult>();
+        Assert.NotNull(result);
+        Assert.True(result.Success, result.Message);
+        var console = app.Services.GetRequiredService<ServerUpdateConsole>().Snapshot(def.Id);
+        Assert.Equal("Success", console.Status);
+        Assert.Contains(console.Lines, line => line.Text.Contains("Success! App '896660'", StringComparison.Ordinal));
+        Assert.False(Directory.Exists(backupRoot));
     }
 
     [Fact]
