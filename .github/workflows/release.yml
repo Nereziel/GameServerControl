@@ -429,10 +429,8 @@ jobs:
 
             Install commands:
 
-                # Windows Agent + Runner (admin PowerShell)
-                # Download GameServerControl-Install-Windows.ps1 and SHA256SUMS from this release,
-                # verify the installer SHA-256, then execute the verified local file:
-                powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\GameServerControl-Install-Windows.ps1
+                # Windows Agent + Runner: paste the single verified command into ordinary PowerShell.
+                # See https://github.com/Nereziel/GameServerControl#windows-install--update
 
                 # Linux Agent / Public Linux VPS Relay
                 # Download the matching GameServerControl-Install-Linux.sh or
