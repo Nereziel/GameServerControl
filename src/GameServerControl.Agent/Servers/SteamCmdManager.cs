@@ -218,9 +218,10 @@ public sealed class SteamCmdManager
         {
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                if (ct.IsCancellationRequested) return (false, -2);
                 var args = $"+force_install_dir \"{installDir}\" +login anonymous +app_update {appId} validate +quit";
                 if (attempt > 1) onLine($"Retrying SteamCMD install (attempt {attempt})…", null);
-                using var recovery = manifestBackup is null ? SteamCmdManifestRecovery.Capture(exe, installDir, appId) : null;
+                var recovery = manifestBackup is null ? SteamCmdManifestRecovery.Capture(exe, installDir, appId) : null;
 
                 var psi = new ProcessStartInfo
                 {
@@ -338,7 +339,11 @@ public sealed class SteamCmdManager
                     lastExitCode == 8 && stateSix && !nonRetryableError && !ct.IsCancellationRequested)
                 {
                     manifestBackup = recovery?.TryBackup(line => onLine(line, null));
-                    if (manifestBackup is not null) continue;
+                    if (manifestBackup is not null)
+                    {
+                        onLine($"Steam denied access to installed depot manifest. Saved {Path.GetFileName(manifestBackup)}; retrying with fresh installation metadata. Game validation may download additional files.", null);
+                        continue;
+                    }
                 }
 
                 if (hardError) return (false, lastExitCode);
