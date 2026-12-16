@@ -67,10 +67,9 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
             var length = _log.Length - _offset;
             if (length <= 0 || length > MaxLogBytes) return null;
             _log.Position = _offset;
-            using var reader = new StreamReader(_log, Encoding.UTF8, true, 4096, leaveOpen: true);
-            var fresh = new char[(int)length];
-            var count = reader.ReadBlock(fresh, 0, fresh.Length);
-            var lines = new string(fresh, 0, count).Split('\n');
+            var fresh = new byte[(int)length];
+            _log.ReadExactly(fresh);
+            var lines = Encoding.UTF8.GetString(fresh).Split('\n');
 
             if (!File.Exists(_acf) || !IsOrdinaryPath(_acf) || new FileInfo(_acf).Length > MaxAcfBytes)
                 return null;
@@ -81,7 +80,7 @@ internal sealed class SteamCmdManifestRecovery : IDisposable
             var target = Regex.Match(acf, @"""TargetBuildID""\s+""([0-9]+)""");
             var depots = Regex.Match(acf, @"""InstalledDepots""\s*\{((?:[^{}]|\{[^{}]*\})*)\}");
             if (!app.Success || app.Groups[1].Value != _appId ||
-                !build.Success || !target.Success || target.Groups[1].Value == "0" ||
+                !build.Success || build.Groups[1].Value == "0" || !target.Success || target.Groups[1].Value == "0" ||
                 build.Groups[1].Value == target.Groups[1].Value || !depots.Success)
                 return null;
 
