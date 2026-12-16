@@ -129,4 +129,64 @@ public sealed class SteamCmdManifestRecoveryTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Fresh_log_detection_and_restore_are_safe_on_native_filesystem(bool replaceLog, bool wrongFolder)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "gsc-recovery-native-" + Guid.NewGuid().ToString("N"));
+        var installDir = Path.Combine(root, "Game With Spaces");
+        var steamapps = Path.Combine(installDir, "steamapps");
+        var acf = Path.Combine(steamapps, "appmanifest_896660.acf");
+        var log = Path.Combine(root, "logs", "content_log.txt");
+        Directory.CreateDirectory(steamapps);
+        Directory.CreateDirectory(Path.GetDirectoryName(log)!);
+        try
+        {
+            const string original = """
+                "AppState"
+                {
+                    "appid" "896660"
+                    "buildid" "1"
+                    "TargetBuildID" "2"
+                    "InstalledDepots"
+                    {
+                        "896661" { "manifest" "123456789" "size" "100" }
+                    }
+                }
+                """;
+            File.WriteAllText(acf, original);
+            File.WriteAllText(log, "old log record\n");
+            var snapshot = SteamCmdManifestRecovery.Capture(Path.Combine(root, "steamcmd.exe"), installDir, "896660");
+            Assert.NotNull(snapshot);
+            var folder = Path.Combine(wrongFolder ? root : installDir, "steamapps", "appmanifest_*.acf");
+            if (OperatingSystem.IsWindows()) folder = folder.ToLowerInvariant();
+            var fresh = $"""
+                [2026-12-16 19:14:30] Loaded 1 apps from install folder "{folder}".
+                [2026-12-16 19:14:30] CDepotDownloadMgr::BYldRequestDepotManifest(App: 896660, Depot: 896661, Manifest: 123456789, branch: ): Failed to get manifest request code, 'Access Denied'
+                """;
+            if (replaceLog) File.WriteAllText(log, fresh);
+            else File.AppendAllText(log, fresh);
+            var backup = snapshot!.TryBackup(_ => { });
+            if (replaceLog || wrongFolder)
+            {
+                Assert.Null(backup);
+                Assert.Equal(original, File.ReadAllText(acf));
+                return;
+            }
+            Assert.NotNull(backup);
+            Assert.False(File.Exists(acf));
+            Assert.Equal(original, File.ReadAllText(backup!));
+            SteamCmdManifestRecovery.RestoreIfMissing(backup!, _ => { });
+            Assert.Equal(original, File.ReadAllText(acf));
+            File.WriteAllText(acf, "new manifest");
+            SteamCmdManifestRecovery.RestoreIfMissing(backup!, _ => { });
+            Assert.Equal("new manifest", File.ReadAllText(acf));
+            Assert.Equal(original, File.ReadAllText(backup!));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
 }
