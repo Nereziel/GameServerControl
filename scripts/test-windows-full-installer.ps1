@@ -42,7 +42,7 @@ $runnerAssetName = 'GameServerControl-Runner-windows.zip'
 # the installer's authenticated loopback health probe uses the real cmdlet.
 function Invoke-RestMethod {
     [CmdletBinding()]
-    param([uri]$Uri, [hashtable]$Headers)
+    param([uri]$Uri, [hashtable]$Headers, [switch]$UseBasicParsing)
     if ($Uri.AbsoluteUri -ne "https://api.github.com/repos/Nereziel/GameServerControl/releases/tags/v$ExpectedVersion") {
         throw 'Unexpected installer metadata request.'
     }

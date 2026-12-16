@@ -239,6 +239,10 @@ jobs:
           if ($tray -ne $expected) { throw "Tray ProductVersion '$tray' does not match release '$expected'." }
           Write-Host "Verified Agent + Runner + Tray version $expected"
 
+      - name: Exercise Windows PowerShell 5.1 installer ACL and elevation
+        shell: powershell
+        run: ./scripts/test-windows-desktop-acl.ps1
+
       - name: Exercise packaged Windows Agent
         shell: pwsh
         run: |

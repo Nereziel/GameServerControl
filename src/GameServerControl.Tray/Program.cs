@@ -509,7 +509,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
         Process.Start(new ProcessStartInfo
         {
-            FileName = "powershell.exe",
+            FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+            WorkingDirectory = Environment.SystemDirectory,
             Arguments = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
             UseShellExecute = true,
             Verb = "runas",

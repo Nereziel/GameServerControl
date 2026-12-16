@@ -39,6 +39,10 @@ jobs:
           }
           & ./scripts/validate-windows-updater.ps1
 
+      - name: Exercise Windows PowerShell 5.1 installer ACL and elevation
+        shell: powershell
+        run: ./scripts/test-windows-desktop-acl.ps1
+
       - name: Validate Web UI JavaScript
         run: node scripts/validate-webui.mjs
 
