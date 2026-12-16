@@ -1,29 +1,23 @@
-# GameServerControl — Windows installer / updater (Agent + API + Web UI + optional tray helper).
+# GameServerControl - Windows installer / updater (Agent + API + Web UI + optional tray helper).
 #
-# Run from an elevated PowerShell after downloading GameServerControl-Install-Windows.ps1
+# Run from ordinary PowerShell after downloading GameServerControl-Install-Windows.ps1
 # and verifying it against the SHA256SUMS asset from the same GitHub Release.
+# The installer requests UAC automatically before installing/updating Windows services.
 #
 # Release artifacts are self-contained. No preinstalled .NET runtime is required.
 #
 # Override variables:
-#   $env:GSC_REPO       — owner/name (default: Nereziel/GameServerControl)
-#   $env:GSC_INSTALL    — install root (default: C:\GameServerControl)
-#   $env:GSC_VERSION    — pin a tag like v1.1.0 (default: latest)
-#   $env:GSC_SILENT_UPDATE — when set, skip interactive shortcut/token/tray replacement output
-#   $env:GSC_FROM_TRAY  — internal: updater was started by the tray helper
-
-#Requires -RunAsAdministrator
+#   $env:GSC_REPO       - owner/name (default: Nereziel/GameServerControl)
+#   $env:GSC_INSTALL    - install root (default: C:\GameServerControl)
+#   $env:GSC_VERSION    - pin a tag like v1.1.0 (default: latest)
+#   $env:GSC_SILENT_UPDATE - when set, skip interactive shortcut/token/tray replacement output
+#   $env:GSC_FROM_TRAY  - internal: updater was started by the tray helper
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $isElevated = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isElevated) {
-    Write-Host 'This installer must run as Administrator.' -ForegroundColor Red
-    Write-Host 'Open an elevated PowerShell and run the verified local release installer with -File.' -ForegroundColor Yellow
-    return
-}
 
 $repo      = if ($env:GSC_REPO) { $env:GSC_REPO } else { 'Nereziel/GameServerControl' }
 $installRt = if ($env:GSC_INSTALL) { $env:GSC_INSTALL } else { 'C:\GameServerControl' }
@@ -147,7 +141,7 @@ function Assert-TrustedUpdatePath {
                 $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
                 throw "Updater path has an unsupported ACL entry: $current"
             }
-            if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            if ((([int]$ace.AceFlags) -band ([int][Security.AccessControl.AceFlags]::InheritOnly)) -ne 0) { continue }
             if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
                 $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
                 throw ("Updater path can be modified or replaced by an untrusted account: {0}; SID {1}; access mask 0x{2:X8}" -f $current, $ace.SecurityIdentifier.Value, $ace.AccessMask)
@@ -228,26 +222,47 @@ function Initialize-UpdateInstallRoot {
     $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
     $trusted = @($admins.Value,$system.Value,'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-    $acl.SetAccessRuleProtection($true, $true)
-    $acl.SetOwner($admins)
-    foreach ($rule in @($acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]))) {
-        if ($rule.IdentityReference.Value -in $trusted -or
-            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
-            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0 -or
-            ([long]$rule.FileSystemRights -band 0x500D0156) -eq 0) { continue }
-        $acl.RemoveAccessRuleSpecific($rule)
-        if ($rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None) {
-            $propagation = $rule.PropagationFlags -bor [Security.AccessControl.PropagationFlags]::InheritOnly
-            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-                $rule.IdentityReference,$rule.FileSystemRights,$rule.InheritanceFlags,$propagation,$rule.AccessControlType))
+    # Rewrite exact ACEs, not FileSystemAccessRules: the latter normalize
+    # access masks (including Synchronize) and can merge/split inheritance.
+    # Preserve each child's inherited grant, but remove its effect on the root.
+    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw 'Refusing to repair an unrestricted installation ACL.' }
+    $denies = @()
+    $allows = @()
+    foreach ($ace in $raw.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+            $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
+            throw 'Installation root has an unsupported ACL entry.'
         }
+        # Protected DACL: convert inherited ACEs into equivalent explicit ACEs.
+        $flags = ([int]$ace.AceFlags) -band (-bnot ([int][Security.AccessControl.AceFlags]::Inherited))
+        if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+            $ace.SecurityIdentifier.Value -notin $trusted -and
+            ($flags -band ([int][Security.AccessControl.AceFlags]::InheritOnly)) -eq 0 -and
+            ($ace.AccessMask -band 0x500D0156) -ne 0) {
+            if (($flags -band 3) -eq 0) { continue }
+            $flags = $flags -bor ([int][Security.AccessControl.AceFlags]::InheritOnly)
+        }
+        $entry = [Security.AccessControl.CommonAce]::new([Security.AccessControl.AceFlags]$flags,
+            $ace.AceQualifier, $ace.AccessMask, $ace.SecurityIdentifier, $false, $null)
+        if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessDenied) { $denies += $entry }
+        else { $allows += $entry }
     }
-    foreach ($sid in @($admins,$system)) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+    foreach ($sid in @($admins,$system,$users)) {
+        $rights = if ($sid -eq $users) { [int][Security.AccessControl.FileSystemRights]::ReadAndExecute -bor 0x100000 }
+                  else { [int][Security.AccessControl.FileSystemRights]::FullControl }
+        $allows += [Security.AccessControl.CommonAce]::new([Security.AccessControl.AceFlags]::None,
+            [Security.AccessControl.AceQualifier]::AccessAllowed, $rights, $sid, $false, $null)
     }
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $users,[Security.AccessControl.FileSystemRights]::ReadAndExecute,[Security.AccessControl.AccessControlType]::Allow))
+    $dacl = [Security.AccessControl.RawAcl]::new($raw.DiscretionaryAcl.Revision, ($denies.Count + $allows.Count))
+    foreach ($entry in ($denies + $allows)) { $dacl.InsertAce($dacl.Count, $entry) }
+    $raw.DiscretionaryAcl = $dacl
+    $raw.Owner = $admins
+    $raw.SetFlags([Security.AccessControl.ControlFlags](([int]$raw.ControlFlags) -bor ([int][Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)))
+    $bytes = [byte[]]::new($raw.BinaryLength)
+    $raw.GetBinaryForm($bytes, 0)
+    $sections = [Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner
+    $acl.SetSecurityDescriptorBinaryForm($bytes, $sections)
     Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
     Assert-TrustedUpdatePath -Path $Path
     Write-Host '    -- Repaired unsafe effective permissions on the install root only.'
@@ -554,6 +569,63 @@ function Test-AgentUpdateHealth {
     return $false
 }
 
+# Elevate only the explicitly launched installer/bootstrap. Never re-open a
+# user-writable script as Administrator: copy the selected bytes into protected
+# staging and require the pre-UAC hash before executing them.
+function Invoke-InstallerElevation {
+    param([string]$SourcePath)
+    if (-not $SourcePath) { throw 'Save the release script to a file before running it.' }
+    $sourceHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
+    $settings = @{ Path = $SourcePath; Hash = $sourceHash; Overrides = @{} }
+    foreach ($name in @('GSC_REPO','GSC_INSTALL','GSC_VERSION','GSC_SILENT_UPDATE','GSC_FROM_TRAY')) {
+        $settings.Overrides[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    $data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Depth 4 -Compress)))
+    $definitions = foreach ($name in @('Assert-TrustedUpdatePath','New-TrustedUpdateDirectory','New-PrivateUpdateStaging')) {
+        'function ' + $name + ' {' + (Get-Command -Name $name -CommandType Function).Definition + '}'
+    }
+    $launcher = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$stage = $null
+try {
+    $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($data)) | ConvertFrom-Json
+    $stage = New-PrivateUpdateStaging
+    $script = Join-Path $stage 'GameServerControl-Setup.ps1'
+    [IO.File]::Copy([string]$settings.Path, $script, $false)
+    if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $settings.Hash) {
+        throw 'Setup file changed during elevation. Download it again.'
+    }
+    Assert-TrustedUpdatePath -Path $script -File
+    foreach ($property in $settings.Overrides.PSObject.Properties) {
+        [Environment]::SetEnvironmentVariable($property.Name, $property.Value, 'Process')
+    }
+    & $script
+    exit 0
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    if (-not $env:GSC_SILENT_UPDATE) { Read-Host 'Press Enter to close' | Out-Null }
+    exit 1
+} finally {
+    if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+}
+'@
+    $command = '$data = ' + "'" + $data + "'" + [Environment]::NewLine + ($definitions -join [Environment]::NewLine) + [Environment]::NewLine + $launcher
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    Write-Host 'Administrator approval is needed to install/update Windows services.'
+    try {
+        $process = Start-Process -FilePath $powerShell -WorkingDirectory ([Environment]::SystemDirectory) -Verb RunAs -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    } catch { throw 'Administrator approval was cancelled or could not be requested. Setup did not start.' }
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw "Setup failed (exit code $($process.ExitCode)). See the setup window for details." }
+}
+
+if (-not $isElevated) {
+    Invoke-InstallerElevation -SourcePath $PSCommandPath
+    return
+}
+
 # Serialize by the fixed Windows service name so concurrent GUI/tray/CLI
 # upgrades cannot overwrite one another's rollback state.
 $installerMutex = [Threading.Mutex]::new($false, 'Global\GameServerControlAgentInstaller')
@@ -569,7 +641,7 @@ Write-Host '-------------------------------------'
 Write-Host "Repository: $repo"
 Write-Ok 'Web-only administration: Agent + API + browser UI.'
 Write-Ok 'Optional tray helper provides quick local service controls.'
-Write-Ok 'Self-contained release — system .NET runtime is not required.'
+Write-Ok 'Self-contained release - system .NET runtime is not required.'
 
 Write-Step 'Resolving release from GitHub'
 $apiUrl = if ($pinnedTag) {
@@ -578,12 +650,12 @@ $apiUrl = if ($pinnedTag) {
     "https://api.github.com/repos/$repo/releases/latest"
 }
 $headers = @{ 'User-Agent' = 'gsc-installer' }
-try { $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers }
-catch { throw "Could not resolve a GitHub release from $repo. $($_.Exception.Message)" }
+try { $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing }
+catch { throw "Could not resolve GitHub release at $apiUrl. $($_.Exception.Message)" }
 $tag = [string]$release.tag_name
 if ([string]::IsNullOrWhiteSpace($tag)) { throw 'Resolved release does not contain a tag name.' }
 if ($pinnedTag -and $tag -ne $pinnedTag) { throw "Resolved release tag '$tag' does not match requested tag '$pinnedTag'." }
-Write-Ok "Tag: $tag  ·  Published: $($release.published_at)"
+Write-Ok "Tag: $tag  |  Published: $($release.published_at)"
 
 $asset = $release.assets | Where-Object { $_.name -eq 'GameServerControl-Agent-windows.zip' } | Select-Object -First 1
 if (-not $asset) { throw 'Release asset not found: GameServerControl-Agent-windows.zip' }
@@ -601,21 +673,21 @@ Assert-PreviousPayloadAbsent -Path $previousRunnerDir
 Write-Step 'Downloading and verifying Agent + Web UI'
 $tmpRoot = New-PrivateUpdateStaging
 $checksumsPath = Join-Path $tmpRoot 'SHA256SUMS'
-Invoke-WebRequest -Uri $checksumAsset.browser_download_url -OutFile $checksumsPath
+Invoke-WebRequest -UseBasicParsing -Uri $checksumAsset.browser_download_url -OutFile $checksumsPath
 
 $agentZip = Join-Path $tmpRoot 'agent.zip'
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $agentZip
+Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $agentZip
 Assert-ReleaseAssetHash -Path $agentZip -AssetName $asset.name -ManifestPath $checksumsPath
 Write-Ok 'Agent package downloaded and SHA-256 verified.'
 
 $runnerZip = Join-Path $tmpRoot 'runner.zip'
-Invoke-WebRequest -Uri $runnerAsset.browser_download_url -OutFile $runnerZip
+Invoke-WebRequest -UseBasicParsing -Uri $runnerAsset.browser_download_url -OutFile $runnerZip
 Assert-ReleaseAssetHash -Path $runnerZip -AssetName $runnerAsset.name -ManifestPath $checksumsPath
 Write-Ok 'Runner package downloaded and SHA-256 verified.'
 
 $trayZip = Join-Path $tmpRoot 'tray.zip'
 if ($installTray) {
-    Invoke-WebRequest -Uri $trayAsset.browser_download_url -OutFile $trayZip
+    Invoke-WebRequest -UseBasicParsing -Uri $trayAsset.browser_download_url -OutFile $trayZip
     Assert-ReleaseAssetHash -Path $trayZip -AssetName $trayAsset.name -ManifestPath $checksumsPath
     Write-Ok 'Tray helper package downloaded and SHA-256 verified.'
 } elseif (-not $trayAsset) {
@@ -728,7 +800,7 @@ $steamCmdExe = Join-Path $steamCmdDir 'steamcmd.exe'
 if (-not (Test-Path $steamCmdExe)) {
     New-Item -ItemType Directory -Force -Path $steamCmdDir | Out-Null
     $steamZip = Join-Path $tmpRoot 'steamcmd.zip'
-    Invoke-WebRequest -Uri 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip' -OutFile $steamZip
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip' -OutFile $steamZip
     Expand-Archive -Path $steamZip -DestinationPath $steamCmdDir -Force
 }
 if (-not (Test-Path $steamCmdExe)) { throw "SteamCMD extraction completed but steamcmd.exe is missing: $steamCmdExe" }
@@ -811,7 +883,7 @@ function Assert-TrustedUpdatePath {
                 $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
                 throw "Updater path has an unsupported ACL entry: $current"
             }
-            if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            if ((([int]$ace.AceFlags) -band ([int][Security.AccessControl.AceFlags]::InheritOnly)) -ne 0) { continue }
             if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
                 $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
                 throw ("Updater path can be modified or replaced by an untrusted account: {0}; SID {1}; access mask 0x{2:X8}" -f $current, $ace.SecurityIdentifier.Value, $ace.AccessMask)
@@ -959,7 +1031,7 @@ $apiUrl = if ($requestedTag) {
     "https://api.github.com/repos/$repo/releases/latest"
 }
 $headers = @{ 'User-Agent' = 'gsc-updater' }
-$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
 $tag = [string]$release.tag_name
 if ([string]::IsNullOrWhiteSpace($tag)) { throw 'Resolved release does not contain a tag name.' }
 if ($requestedTag -and $tag -ne $requestedTag) { throw "Resolved release tag '$tag' does not match requested tag '$requestedTag'." }
@@ -973,8 +1045,8 @@ $tmpRoot = New-PrivateUpdateStaging
 try {
     $installerPath = Join-Path $tmpRoot 'GameServerControl-Install-Windows.ps1'
     $manifestPath = Join-Path $tmpRoot 'SHA256SUMS'
-    Invoke-WebRequest -Uri $installerAsset.browser_download_url -OutFile $installerPath
-    Invoke-WebRequest -Uri $checksumAsset.browser_download_url -OutFile $manifestPath
+    Invoke-WebRequest -UseBasicParsing -Uri $installerAsset.browser_download_url -OutFile $installerPath
+    Invoke-WebRequest -UseBasicParsing -Uri $checksumAsset.browser_download_url -OutFile $manifestPath
     Assert-ReleaseAssetHash -Path $installerPath -AssetName $installerAsset.name -ManifestPath $manifestPath
 
     $env:GSC_REPO = $repo
