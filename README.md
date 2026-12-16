@@ -53,25 +53,15 @@ The **Agent soak test** workflow runs a ten-minute native-service workload for c
 
 ## Windows install / update
 
-Open ordinary **PowerShell**. The installer asks for administrator approval (UAC) automatically before modifying Windows services. Download `GameServerControl-Install-Windows.ps1` and `SHA256SUMS` from the **same versioned [GitHub Release](https://github.com/Nereziel/GameServerControl/releases/latest)**, then verify the downloaded installer's SHA-256 before execution. Do not pipe mutable `main` branch script text directly into `iex`.
-
-The version-pinned bootstrap is also published as `GameServerControl-Bootstrap-Windows.ps1` in releases and included in the checksum manifest. If you use it, verify its SHA-256 in the same way before executing it with `.\GameServerControl-Bootstrap-Windows.ps1`. The installer preserves existing Agent configuration.
-
-Run the following in the directory containing the release installer and checksum manifest. The installer selects the latest release by default:
+Open ordinary **PowerShell** (no Administrator window needed). Copy the following command and press Enter. The same command installs or updates GameServerControl, automatically selects the latest stable release (v1.2.3 or newer), verifies the installer against GitHub's published SHA-256 asset digest, and requests UAC for service operations. No manual download or permanent execution-policy change is required.
 
 ```powershell
-$line = Get-Content .\SHA256SUMS | Where-Object { $_ -match 'GameServerControl-Install-Windows\.ps1$' } | Select-Object -First 1
-if (-not $line) { throw 'Installer hash is missing from SHA256SUMS.' }
-$expected = ($line -split '\s+')[0].ToLowerInvariant()
-$actual = (Get-FileHash .\GameServerControl-Install-Windows.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actual -ne $expected) { throw 'Installer SHA-256 mismatch.' }
-Unblock-File -LiteralPath .\GameServerControl-Install-Windows.ps1
-.\GameServerControl-Install-Windows.ps1
+& { $ErrorActionPreference='Stop'; $r=Invoke-RestMethod -UseBasicParsing 'https://api.github.com/repos/Nereziel/GameServerControl/releases/latest'; if ($r.tag_name -notmatch '^v\d+\.\d+\.\d+$' -or [version]($r.tag_name.Substring(1)) -lt [version]'1.2.3') { throw 'Windows setup requires release v1.2.3 or newer.' }; $a=@($r.assets | Where-Object name -ceq 'GameServerControl-Install-Windows.ps1'); if ($a.Count -ne 1 -or $a[0].digest -notmatch '^sha256:[0-9a-fA-F]{64}$') { throw 'Installer or SHA-256 digest missing.' }; $p=Join-Path ([IO.Path]::GetTempPath()) ('gsc-'+[guid]::NewGuid().ToString('N')+'.ps1'); $old=$env:GSC_VERSION; $repo=$env:GSC_REPO; try { Invoke-WebRequest -UseBasicParsing -Uri $a[0].browser_download_url -OutFile $p; if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $a[0].digest.Substring(7)) { throw 'Installer SHA-256 mismatch.' }; $env:GSC_VERSION=$r.tag_name; $env:GSC_REPO='Nereziel/GameServerControl'; & (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $p; if ($LASTEXITCODE -ne 0) { throw "Setup failed (exit $LASTEXITCODE)." } } finally { $env:GSC_VERSION=$old; $env:GSC_REPO=$repo; Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
 ```
 
-If your execution policy still blocks the verified script, use `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force` in this PowerShell window only. No machine-wide policy change is required. Existing `GSC_VERSION` overrides still pin the selected release; remove the variable to use the latest release.
+Existing configuration and game data are retained. For a custom installation path, keep the existing `GSC_INSTALL` override. The command pins the selected release for the installer and restores any previous release/repository overrides afterward. If the installer digest is absent or mismatched it stops without executing the downloaded script. Trust the official GitHub repository; a digest from GitHub is an integrity check, not an independent code signature.
 
-Do not run installation scripts from the mutable `main` branch through `iex`. Release artifacts are tied to a versioned tag and a SHA-256 manifest. A checksum from the same release provides integrity checking; the GitHub release itself must also be trusted.
+For offline/manual verification, download the installer and `SHA256SUMS` from the same versioned [GitHub Release](https://github.com/Nereziel/GameServerControl/releases/latest), verify its hash, and execute the local file. Do not pipe mutable `main` branch script text into `iex`.
 
 Default locations:
 

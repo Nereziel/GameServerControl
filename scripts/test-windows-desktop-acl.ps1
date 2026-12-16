@@ -128,3 +128,65 @@ try {
 } finally {
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
 }
+
+
+# Test the exact documented paste-and-run command, not a separately maintained
+# approximation. Mock only GitHub HTTP responses; launch a harmless local script
+# through the real Windows PowerShell process and verify digest/pin/exit handling.
+$readme = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../README.md') -Raw
+$match = [regex]::Match($readme, '(?m)^& \{ \$ErrorActionPreference=''Stop''; \$r=Invoke-RestMethod[^\r\n]+')
+if (-not $match.Success) { throw 'README Windows one-command installer missing.' }
+$command = [scriptblock]::Create($match.Value)
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('gsc-quick-test-' + [guid]::NewGuid().ToString('N'))
+$oldVersion = $env:GSC_VERSION
+$oldRepo = $env:GSC_REPO
+$oldMarker = $env:GSC_QUICK_TEST_MARKER
+try {
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    $payload = Join-Path $fixture 'payload.ps1'
+    $env:GSC_QUICK_TEST_MARKER = Join-Path $fixture 'executed'
+    [IO.File]::WriteAllText($payload, 'if ($env:GSC_VERSION -ne "v9.8.7" -or $env:GSC_REPO -ne "Nereziel/GameServerControl") { exit 7 }; [IO.File]::WriteAllText($env:GSC_QUICK_TEST_MARKER, $PSCommandPath)')
+    $digest = 'sha256:' + (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+    $tag = 'v9.8.7'
+    $env:GSC_VERSION = 'v1.0.0'
+    $env:GSC_REPO = 'fixture/old'
+    $downloads = [Collections.Generic.List[string]]::new()
+    function Invoke-RestMethod {
+        [CmdletBinding()]
+        param([Parameter(Position=0)][uri]$Uri,[switch]$UseBasicParsing)
+        if ($Uri.AbsoluteUri -ne 'https://api.github.com/repos/Nereziel/GameServerControl/releases/latest') { throw 'Unexpected metadata URL.' }
+        return [pscustomobject]@{tag_name=$tag;assets=@([pscustomobject]@{name='GameServerControl-Install-Windows.ps1';digest=$digest;browser_download_url='https://gsc-fixture.invalid/installer.ps1'})}
+    }
+    function Invoke-WebRequest {
+        [CmdletBinding()]
+        param([uri]$Uri,[string]$OutFile,[switch]$UseBasicParsing)
+        if ($Uri.AbsoluteUri -ne 'https://gsc-fixture.invalid/installer.ps1') { throw 'Unexpected installer URL.' }
+        $downloads.Add($OutFile)
+        Copy-Item -LiteralPath $payload -Destination $OutFile
+    }
+    & $command
+    if (-not (Test-Path -LiteralPath $env:GSC_QUICK_TEST_MARKER)) { throw 'Verified installer was not executed.' }
+    $executed = Get-Content -LiteralPath $env:GSC_QUICK_TEST_MARKER -Raw
+    if (Test-Path -LiteralPath $executed) { throw 'Downloaded installer was not cleaned up.' }
+    if ($env:GSC_VERSION -ne 'v1.0.0' -or $env:GSC_REPO -ne 'fixture/old') { throw 'Caller overrides were not restored.' }
+    Remove-Item -LiteralPath $env:GSC_QUICK_TEST_MARKER
+    $digest = 'sha256:' + ('0' * 64)
+    $refused = $false
+    try { & $command } catch { if ($_.Exception.Message -notlike '*SHA-256 mismatch*') { throw }; $refused = $true }
+    if (-not $refused -or (Test-Path -LiteralPath $env:GSC_QUICK_TEST_MARKER)) { throw 'Mismatched installer was executed.' }
+    $tag = 'v1.2.2'
+    $count = $downloads.Count
+    $refused = $false
+    try { & $command } catch { if ($_.Exception.Message -notlike '*requires release v1.2.3*') { throw }; $refused = $true }
+    if (-not $refused -or $downloads.Count -ne $count) { throw 'Broken historical release was not rejected before download.' }
+    foreach ($download in $downloads) {
+        if (Test-Path -LiteralPath $download) { throw 'Temporary installer was retained.' }
+    }
+    Write-Host 'Documented one-command Windows installer: digest, version pin, execution, refusal and cleanup passed.'
+} finally {
+    Remove-Item Function:\Invoke-RestMethod,Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
+    $env:GSC_VERSION = $oldVersion
+    $env:GSC_REPO = $oldRepo
+    $env:GSC_QUICK_TEST_MARKER = $oldMarker
+    if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
+}
