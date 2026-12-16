@@ -569,6 +569,53 @@ function Test-AgentUpdateHealth {
     return $false
 }
 
+# User-facing shortcuts and Tray belong to the interactive user, not to
+# the administrator account used to approve the service installation.
+function Complete-UserInstall {
+    param([string]$InstallRoot, [switch]$FromTray, [switch]$StartTray)
+    try {
+        $agentExe = Join-Path $InstallRoot 'Agent\GameServerControl.Agent.exe'
+        $trayExe = Join-Path $InstallRoot 'Tray\GameServerControl.Tray.exe'
+        $helper = Join-Path $InstallRoot 'Update-GameServerControl.ps1'
+        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+        if (-not [string]::IsNullOrWhiteSpace($desktop) -and (Test-Path -LiteralPath $desktop)) {
+            $legacy = Join-Path $desktop 'GameServerControl.lnk'
+            if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy -Force }
+            @"
+[InternetShortcut]
+URL=http://localhost:5099/
+IconFile=$agentExe
+IconIndex=0
+"@ | Set-Content -LiteralPath (Join-Path $desktop 'GameServerControl.url') -Encoding ASCII
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut((Join-Path $desktop 'Update GameServerControl.lnk'))
+            $shortcut.TargetPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+            $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File " + [char]34 + $helper + [char]34
+            $shortcut.WorkingDirectory = [Environment]::SystemDirectory
+            $shortcut.Description = 'Update GameServerControl'
+            $shortcut.Save()
+            if (Test-Path -LiteralPath $trayExe) {
+                $shortcut = $shell.CreateShortcut((Join-Path $desktop 'GameServerControl Tray.lnk'))
+                $shortcut.TargetPath = $trayExe
+                $shortcut.Arguments = '--url http://localhost:5099/'
+                $shortcut.WorkingDirectory = [Environment]::SystemDirectory
+                $shortcut.Save()
+            }
+        }
+        if (Test-Path -LiteralPath $trayExe) {
+            Assert-TrustedUpdatePath -Path $trayExe -File
+            $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            New-Item -Path $runKey -Force | Out-Null
+            Set-ItemProperty -Path $runKey -Name 'GameServerControlTray' -Value ('"' + $trayExe + '" --url "http://localhost:5099/"')
+            if ($StartTray -and -not $FromTray) {
+                Start-Process -FilePath $trayExe -WorkingDirectory ([Environment]::SystemDirectory) -ArgumentList '--url','http://localhost:5099/'
+                Write-Host 'Tray helper started in the current user session.'
+            }
+        }
+        Write-Host 'Open http://localhost:5099/ or use the GameServerControl Tray.'
+    } catch { Write-Warning "Installation succeeded, but user shortcuts or Tray could not be configured: $($_.Exception.Message)" }
+}
+
 # Elevate only the explicitly launched installer/bootstrap. Never re-open a
 # user-writable script as Administrator: copy the selected bytes into protected
 # staging and require the pre-UAC hash before executing them.
@@ -600,6 +647,7 @@ try {
     foreach ($property in $settings.Overrides.PSObject.Properties) {
         [Environment]::SetEnvironmentVariable($property.Name, $property.Value, 'Process')
     }
+    $env:GSC_DEFER_USER_SETUP = '1'
     & $script
     exit 0
 } catch {
@@ -623,6 +671,7 @@ try {
 
 if (-not $isElevated) {
     Invoke-InstallerElevation -SourcePath $PSCommandPath
+    if (-not $silentUpdate) { Complete-UserInstall -InstallRoot $installRt -FromTray:$fromTray -StartTray }
     return
 }
 
@@ -1061,11 +1110,10 @@ try {
     Remove-Item $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# A tray started from an elevated installer can launch this helper already elevated. In that
-# case there is no non-elevated parent waiting to restart it, so restart it here. When an
-# ordinary non-elevated parent exists, it owns the restart and this child stays out of the way.
+# Only the non-elevated parent may restart Tray. If an old elevated Tray
+# invoked the helper, the user can start it normally from the desktop.
 if ($FromTray -and -not $ElevatedChild) {
-    Start-TrayAgain
+    Write-Host 'Update complete. Start Tray from your normal Windows desktop.'
 }
 '@
 Write-TrustedUpdateHelper -Path $updateHelper -Content $updateHelperContent
@@ -1179,50 +1227,11 @@ if ($hadPreviousRunner -and (Test-Path $previousRunnerDir)) {
 }
 
 if (-not $silentUpdate) {
-    Write-Step 'Refreshing desktop shortcuts'
-    $userDesktop = [Environment]::GetFolderPath('DesktopDirectory')
-    $legacyShortcut = Join-Path $userDesktop 'GameServerControl.lnk'
-    if (Test-Path $legacyShortcut) { Remove-Item $legacyShortcut -Force -ErrorAction SilentlyContinue }
-
-    $webShortcut = Join-Path $userDesktop 'GameServerControl.url'
-    @"
-[InternetShortcut]
-URL=http://localhost:5099/
-IconFile=$svcExePath
-IconIndex=0
-"@ | Set-Content -LiteralPath $webShortcut -Encoding ASCII
-    Write-Ok "Web shortcut: $webShortcut"
-
-    $sh = New-Object -ComObject WScript.Shell
-    $updateShortcutPath = Join-Path $userDesktop 'Update GameServerControl.lnk'
-    $upd = $sh.CreateShortcut($updateShortcutPath)
-    $upd.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $upd.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$updateHelper`""
-    $upd.WorkingDirectory = $installRt
-    $upd.IconLocation = "$svcExePath,0"
-    $upd.Description = 'Update GameServerControl Agent/API/Web UI/Tray'
-    $upd.Save()
-    Write-Ok "Updater shortcut: $updateShortcutPath"
-
-    if (Test-Path $trayExe) {
-        Write-Step 'Configuring tray helper autostart'
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        New-Item -Path $runKey -Force | Out-Null
-        Set-ItemProperty -Path $runKey -Name 'GameServerControlTray' -Value "`"$trayExe`" --url `"http://localhost:5099/`""
-        Write-Ok 'Tray helper will start when this user signs in.'
-
-        if (-not $fromTray) {
-            try {
-                Get-Process -Name 'GameServerControl.Tray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                Start-Process -FilePath $trayExe -ArgumentList '--url', 'http://localhost:5099/'
-                Write-Ok 'Tray helper started.'
-            } catch { Write-Warn2 "Could not start tray helper now: $_" }
-        } else {
-            Write-Skip 'Tray update: updater helper will restart the tray helper.'
-        }
+    if (-not $env:GSC_DEFER_USER_SETUP) {
+        # Already elevated manual launch: create shortcuts but never start an
+        # elevated Tray. The normal launcher handles per-user setup after UAC.
+        Complete-UserInstall -InstallRoot $installRt -FromTray:$fromTray
     }
-
-    Write-Step 'API token access'
     Write-Ok 'Open the tray menu > Copy Agent API token to copy the local token without displaying it.'
     Write-Ok 'Open the tray menu > Manage API tokens to create, replace or revoke additional tokens.'
     Write-Skip 'API tokens are not written to installer logs or console output.'
