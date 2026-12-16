@@ -108,6 +108,53 @@
         return $path
     }
 
+# User-facing shortcuts and Tray belong to the interactive user, not to
+# the administrator account used to approve the service installation.
+function Complete-UserInstall {
+    param([string]$InstallRoot, [switch]$FromTray, [switch]$StartTray)
+    try {
+        $agentExe = Join-Path $InstallRoot 'Agent\GameServerControl.Agent.exe'
+        $trayExe = Join-Path $InstallRoot 'Tray\GameServerControl.Tray.exe'
+        $helper = Join-Path $InstallRoot 'Update-GameServerControl.ps1'
+        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+        if (-not [string]::IsNullOrWhiteSpace($desktop) -and (Test-Path -LiteralPath $desktop)) {
+            $legacy = Join-Path $desktop 'GameServerControl.lnk'
+            if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy -Force }
+            @"
+[InternetShortcut]
+URL=http://localhost:5099/
+IconFile=$agentExe
+IconIndex=0
+"@ | Set-Content -LiteralPath (Join-Path $desktop 'GameServerControl.url') -Encoding ASCII
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut((Join-Path $desktop 'Update GameServerControl.lnk'))
+            $shortcut.TargetPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+            $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File " + [char]34 + $helper + [char]34
+            $shortcut.WorkingDirectory = [Environment]::SystemDirectory
+            $shortcut.Description = 'Update GameServerControl'
+            $shortcut.Save()
+            if (Test-Path -LiteralPath $trayExe) {
+                $shortcut = $shell.CreateShortcut((Join-Path $desktop 'GameServerControl Tray.lnk'))
+                $shortcut.TargetPath = $trayExe
+                $shortcut.Arguments = '--url http://localhost:5099/'
+                $shortcut.WorkingDirectory = [Environment]::SystemDirectory
+                $shortcut.Save()
+            }
+        }
+        if (Test-Path -LiteralPath $trayExe) {
+            Assert-TrustedUpdatePath -Path $trayExe -File
+            $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            New-Item -Path $runKey -Force | Out-Null
+            Set-ItemProperty -Path $runKey -Name 'GameServerControlTray' -Value ('"' + $trayExe + '" --url "http://localhost:5099/"')
+            if ($StartTray -and -not $FromTray) {
+                Start-Process -FilePath $trayExe -WorkingDirectory ([Environment]::SystemDirectory) -ArgumentList '--url','http://localhost:5099/'
+                Write-Host 'Tray helper started in the current user session.'
+            }
+        }
+        Write-Host 'Open http://localhost:5099/ or use the GameServerControl Tray.'
+    } catch { Write-Warning "Installation succeeded, but user shortcuts or Tray could not be configured: $($_.Exception.Message)" }
+}
+
 # Elevate only the explicitly launched installer/bootstrap. Never re-open a
 # user-writable script as Administrator: copy the selected bytes into protected
 # staging and require the pre-UAC hash before executing them.
@@ -139,6 +186,7 @@ try {
     foreach ($property in $settings.Overrides.PSObject.Properties) {
         [Environment]::SetEnvironmentVariable($property.Name, $property.Value, 'Process')
     }
+    $env:GSC_DEFER_USER_SETUP = '1'
     & $script
     exit 0
 } catch {
@@ -162,6 +210,10 @@ try {
 
     if (-not $isAdmin) {
         Invoke-InstallerElevation -SourcePath $PSCommandPath
+        if (-not $env:GSC_SILENT_UPDATE) {
+            $installRoot = if ($env:GSC_INSTALL) { $env:GSC_INSTALL } else { 'C:\GameServerControl' }
+            Complete-UserInstall -InstallRoot $installRoot -FromTray:([bool]$env:GSC_FROM_TRAY) -StartTray
+        }
         return
     }
 
