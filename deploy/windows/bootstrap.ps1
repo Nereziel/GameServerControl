@@ -1,6 +1,6 @@
 # GameServerControl Windows release-pinned bootstrap.
 # Download this script plus SHA256SUMS from a versioned GitHub Release;
-# verify its checksum, then execute the local file from elevated PowerShell.
+# verify its checksum, then execute the local file from ordinary PowerShell (UAC is automatic).
 # Do NOT pipe mutable main-branch script text directly into iex.
 #
 # The bootstrap fetches the installer and checksum manifest from one stable GitHub Release,
@@ -14,9 +14,6 @@
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $isAdmin = ([Security.Principal.WindowsPrincipal] $identity).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) {
-        throw 'Start PowerShell as Administrator, then run the one-line installer again.'
-    }
 
     # Privileged scripts/payload roots must not be writable or replaceable by
     # ordinary accounts. Ancestors may permit creating other children (e.g.
@@ -52,7 +49,7 @@
                     $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,[Security.AccessControl.AceQualifier]::AccessDenied)) {
                     throw "Updater path has an unsupported ACL entry: $current"
                 }
-                if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+                if ((([int]$ace.AceFlags) -band ([int][Security.AccessControl.AceFlags]::InheritOnly)) -ne 0) { continue }
                 if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
                     $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $mask) -ne 0) {
                     throw ("Updater path can be modified or replaced by an untrusted account: {0}; SID {1}; access mask 0x{2:X8}" -f $current, $ace.SecurityIdentifier.Value, $ace.AccessMask)
@@ -111,6 +108,63 @@
         return $path
     }
 
+# Elevate only the explicitly launched installer/bootstrap. Never re-open a
+# user-writable script as Administrator: copy the selected bytes into protected
+# staging and require the pre-UAC hash before executing them.
+function Invoke-InstallerElevation {
+    param([string]$SourcePath)
+    if (-not $SourcePath) { throw 'Save the release script to a file before running it.' }
+    $sourceHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
+    $settings = @{ Path = $SourcePath; Hash = $sourceHash; Overrides = @{} }
+    foreach ($name in @('GSC_REPO','GSC_INSTALL','GSC_VERSION','GSC_SILENT_UPDATE','GSC_FROM_TRAY')) {
+        $settings.Overrides[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    $data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Depth 4 -Compress)))
+    $definitions = foreach ($name in @('Assert-TrustedUpdatePath','New-TrustedUpdateDirectory','New-PrivateUpdateStaging')) {
+        'function ' + $name + ' {' + (Get-Command -Name $name -CommandType Function).Definition + '}'
+    }
+    $launcher = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$stage = $null
+try {
+    $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($data)) | ConvertFrom-Json
+    $stage = New-PrivateUpdateStaging
+    $script = Join-Path $stage 'GameServerControl-Setup.ps1'
+    [IO.File]::Copy([string]$settings.Path, $script, $false)
+    if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $settings.Hash) {
+        throw 'Setup file changed during elevation. Download it again.'
+    }
+    Assert-TrustedUpdatePath -Path $script -File
+    foreach ($property in $settings.Overrides.PSObject.Properties) {
+        [Environment]::SetEnvironmentVariable($property.Name, $property.Value, 'Process')
+    }
+    & $script
+    exit 0
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    if (-not $env:GSC_SILENT_UPDATE) { Read-Host 'Press Enter to close' | Out-Null }
+    exit 1
+} finally {
+    if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+}
+'@
+    $command = '$data = ' + "'" + $data + "'" + [Environment]::NewLine + ($definitions -join [Environment]::NewLine) + [Environment]::NewLine + $launcher
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    Write-Host 'Administrator approval is needed to install/update Windows services.'
+    try {
+        $process = Start-Process -FilePath $powerShell -WorkingDirectory ([Environment]::SystemDirectory) -Verb RunAs -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    } catch { throw 'Administrator approval was cancelled or could not be requested. Setup did not start.' }
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw "Setup failed (exit code $($process.ExitCode)). See the setup window for details." }
+}
+
+    if (-not $isAdmin) {
+        Invoke-InstallerElevation -SourcePath $PSCommandPath
+        return
+    }
+
     $repo = 'Nereziel/GameServerControl'
     $requestedTag = $env:GSC_VERSION
     if ($requestedTag -and $requestedTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
@@ -123,7 +177,7 @@
         "https://api.github.com/repos/$repo/releases/latest"
     }
 
-    $release = Invoke-RestMethod -Uri $releaseUrl -Headers @{ 'User-Agent' = 'GameServerControl-Windows-Bootstrap' }
+    $release = Invoke-RestMethod -UseBasicParsing -Uri $releaseUrl -Headers @{ 'User-Agent' = 'GameServerControl-Windows-Bootstrap' }
     $tag = [string]$release.tag_name
     if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or ($requestedTag -and $tag -ne $requestedTag)) {
         throw 'The resolved GitHub Release does not match the requested stable version.'
