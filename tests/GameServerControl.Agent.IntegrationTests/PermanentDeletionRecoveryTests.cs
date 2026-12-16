@@ -247,6 +247,86 @@ public sealed class PermanentDeletionRecoveryTests
         public Task RemoveForDeletedServerAsync(string serverId, CancellationToken ct) => callback(ct);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Permanent_deletion_preserves_requested_backup_or_refuses_if_backup_fails(
+        bool createBackup, bool missingSaveDirectory)
+    {
+        using var factory = new AgentTestFactory();
+        var root = Path.Combine(Path.GetTempPath(), "gsc-delete-backup-" + Guid.NewGuid().ToString("N"));
+        var game = Path.Combine(root, "alpha");
+        var saves = Path.Combine(game, "saves");
+        var backupRoot = Path.Combine(factory.TempRoot, "deletion-backups");
+        Directory.CreateDirectory(saves);
+        try
+        {
+            var exe = Path.Combine(game, "gsc" + Guid.NewGuid().ToString("N")[..10]);
+            var save = Path.Combine(saves, "world.save");
+            await File.WriteAllTextAsync(exe, "fixture only");
+            await File.WriteAllTextAsync(save, "world before deletion");
+            using var app = factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
+                config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Agent:PermanentDeleteRoot"] = root,
+                    ["Agent:BackupRoot"] = backupRoot,
+                    ["Agent:OffsiteBackupRoot"] = "",
+                    ["Agent:DisableStatusMonitoring"] = "true",
+                    ["Agent:PublicRelay:StatePath"] = Path.Combine(factory.TempRoot, "delete-backup-relay.json")
+                })));
+            using var client = app.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", AgentTestFactory.AdminToken);
+            var registry = app.Services.GetRequiredService<ServerRegistry>();
+            var store = app.Services.GetRequiredService<ServerStore>();
+            var def = store.Update("alpha", registry.Get("alpha")! with
+            {
+                GuestWorkingDir = game, GuestExePath = exe, DiscordWebhookUrl = null,
+                SaveDirs = missingSaveDirectory ? [saves, Path.Combine(game, "missing")] : [saves]
+            });
+            using var response = await client.PostAsJsonAsync("/api/servers/alpha/delete-completely",
+                new DeleteServerRequest(def.Name, createBackup));
+            var responseText = await response.Content.ReadAsStringAsync();
+            var body = await response.Content.ReadFromJsonAsync<DeleteServerResult>();
+            Assert.NotNull(body);
+            if (missingSaveDirectory)
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                Assert.Equal("backup_failed", body.Code);
+                Assert.False(body.Success);
+                Assert.False(body.BackupCreated);
+                Assert.NotNull(registry.Get(def.Id));
+                Assert.Equal("world before deletion", await File.ReadAllTextAsync(save));
+                Assert.True(File.Exists(exe));
+                Assert.Equal(0, factory.FakeRunner.DeprovisionCalls);
+            }
+            else
+            {
+                Assert.True(response.StatusCode == HttpStatusCode.OK, responseText);
+                Assert.True(body.Success, body.Message);
+                Assert.Equal("deleted", body.Code);
+                Assert.Equal(createBackup, body.BackupCreated);
+                Assert.Null(registry.Get(def.Id));
+                Assert.False(Directory.Exists(game));
+            }
+            Assert.Null(store.PendingPermanentDeletion(def.Id));
+
+            var archives = Directory.Exists(backupRoot)
+                ? Directory.GetFiles(backupRoot, "*.zip", SearchOption.AllDirectories)
+                : Array.Empty<string>();
+            if (createBackup && !missingSaveDirectory)
+            {
+                using var archive = System.IO.Compression.ZipFile.OpenRead(Assert.Single(archives));
+                var entry = Assert.Single(archive.Entries);
+                Assert.Equal("saves/world.save", entry.FullName);
+                using var reader = new StreamReader(entry.Open());
+                Assert.Equal("world before deletion", await reader.ReadToEndAsync());
+            }
+            else Assert.Empty(archives);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task Permanent_deletion_never_accepts_the_volume_root()
     {
