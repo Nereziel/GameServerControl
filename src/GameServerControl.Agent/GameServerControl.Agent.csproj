@@ -15,6 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\GameServerControl.Shared\GameServerControl.Shared.csproj" />
+    <InternalsVisibleTo Include="GameServerControl.Agent.IntegrationTests" />
   </ItemGroup>
   <ItemGroup>
     <None Update="appsettings.json">
