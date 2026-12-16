@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using GameServerControl.Shared;
 
 namespace GameServerControl.Agent.Notifications;
 
@@ -57,15 +58,19 @@ public sealed class AgentUpdateService
 
         var helper = Path.Combine(installRoot, "Update-GameServerControl.ps1");
         var present = File.Exists(helper);
+        var ready = present && WindowsUpdaterPathSecurity.TryValidate(helper, out _);
+        var message = !present
+            ? $"Updater helper is missing: {helper}. Re-run the verified Windows installer once to create it."
+            : ready
+                ? "Updater helper is ready. The Agent can perform a self-update."
+                : "Updater helper or its parent directories have unsafe permissions. Run a verified installer manually from an elevated session; self-update is disabled.";
         return new AgentUpdatePreflight(
             Supported: true,
-            Ready: present,
+            Ready: ready,
             Platform: "Windows",
             HelperPath: helper,
             HelperPresent: present,
-            Message: present
-                ? "Updater helper is ready. The Agent can perform a self-update."
-                : $"Updater helper is missing: {helper}. Re-run the Windows installer once to create it.");
+            Message: message);
     }
 
     public AgentUpdateLaunch StartLatestUpdate()
@@ -84,14 +89,19 @@ public sealed class AgentUpdateService
             if (string.IsNullOrWhiteSpace(installRoot))
                 return Fail("Could not determine the GameServerControl install root.");
 
+            // Revalidate immediately before privileged execution. The
+            // verified parent chain excludes ordinary-user replacement.
+            if (!WindowsUpdaterPathSecurity.TryValidate(helper, out var error))
+                return Fail(error);
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{helper}\" -Silent",
-                WorkingDirectory = installRoot,
+                FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            foreach (var argument in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helper, "-Silent" })
+                psi.ArgumentList.Add(argument);
 
             var repo = _cfg["Agent:Repo"];
             if (!string.IsNullOrWhiteSpace(repo)) psi.Environment["GSC_REPO"] = repo;

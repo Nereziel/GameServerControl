@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
+using GameServerControl.Shared;
 
 namespace GameServerControl.Tray;
 
@@ -389,6 +390,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
+        if (!WindowsUpdaterPathSecurity.TryValidate(_updateHelper, out var unsafeReason))
+        {
+            ShowBalloon("Unsafe updater path", unsafeReason, ToolTipIcon.Error);
+            return;
+        }
         _startingUpdate = true;
         _updateActionItem.Enabled = false;
         var started = false;
@@ -415,8 +421,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                WorkingDirectory = _installRoot,
+                FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
