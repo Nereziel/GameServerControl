@@ -18,6 +18,8 @@ public sealed class SteamCmdManager
     private readonly IConfiguration _cfg;
     private readonly ILogger<SteamCmdManager> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // SteamCMD shares its content log and cache across game installations.
+    private readonly SemaphoreSlim _updateGate = new(1, 1);
 
     public SteamCmdManager(IConfiguration cfg, ILogger<SteamCmdManager> logger)
     {
@@ -198,145 +200,173 @@ public sealed class SteamCmdManager
         Action<string, int?> onLine,
         CancellationToken ct)
     {
+        await _updateGate.WaitAsync(ct);
+        try { return await RunAppUpdateCoreAsync(installDir, appId, onLine, ct); }
+        finally { _updateGate.Release(); }
+    }
+
+    private async Task<(bool Ok, int ExitCode)> RunAppUpdateCoreAsync(
+        string installDir, string appId, Action<string, int?> onLine, CancellationToken ct)
+    {
         var exe = await EnsureAsync(ct);
         Directory.CreateDirectory(installDir);
 
-        const int maxAttempts = 2;
+        const int maxAttempts = 3; // initial attempt, one bootstrap retry, one manifest recovery
         var lastExitCode = -1;
-
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        string? manifestBackup = null;
+        try
         {
-            var args = $"+force_install_dir \"{installDir}\" +login anonymous +app_update {appId} validate +quit";
-            if (attempt > 1) onLine($"Retrying SteamCMD install (attempt {attempt}/{maxAttempts})…", null);
-
-            var psi = new ProcessStartInfo
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                FileName = exe,
-                Arguments = args,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory
-            };
+                var args = $"+force_install_dir \"{installDir}\" +login anonymous +app_update {appId} validate +quit";
+                if (attempt > 1) onLine($"Retrying SteamCMD install (attempt {attempt})…", null);
+                using var recovery = manifestBackup is null ? SteamCmdManifestRecovery.Capture(exe, installDir, appId) : null;
 
-            using var p = new Process { StartInfo = psi };
-            var progressRegex = new Regex(@"progress:\s*([\d.]+)", RegexOptions.IgnoreCase);
-            var stateGate = new object();
-            var sawSuccess = false;
-            var sawAppUpdateActivity = false;
-            var sawHardError = false;
-            var sawBootstrapRestart = false;
-            var sawNonRetryableError = false;
-            string? lastRecord = null;
-            var lastRecordAt = DateTime.MinValue;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = args,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory
+                };
 
-            void HandleRecord(string raw)
-            {
-                var line = raw.Trim();
-                if (line.Length == 0) return;
+                using var p = new Process { StartInfo = psi };
+                var progressRegex = new Regex(@"progress:\s*([\d.]+)", RegexOptions.IgnoreCase);
+                var stateGate = new object();
+                var sawSuccess = false;
+                var sawAppUpdateActivity = false;
+                var sawHardError = false;
+                var sawBootstrapRestart = false;
+                var sawNonRetryableError = false;
+                var sawStateSix = false;
+                string? lastRecord = null;
+                var lastRecordAt = DateTime.MinValue;
 
-                int? pct = null;
-                var emit = true;
+                void HandleRecord(string raw)
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0) return;
+
+                    int? pct = null;
+                    var emit = true;
+                    lock (stateGate)
+                    {
+                        if (line.Contains($"Error! App '{appId}' state is 0x6 after update job.", StringComparison.OrdinalIgnoreCase)) sawStateSix = true;
+                        if (line.Contains($"Success! App '{appId}'", StringComparison.OrdinalIgnoreCase)) sawSuccess = true;
+                        if (line.Contains("Update state", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("downloading", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("verifying", StringComparison.OrdinalIgnoreCase)) sawAppUpdateActivity = true;
+                        if (line.Contains("ERROR!", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("No subscription", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("Disk write failure", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("Missing file permissions", StringComparison.OrdinalIgnoreCase)) sawHardError = true;
+                        if (line.Contains("Update complete, launching", StringComparison.OrdinalIgnoreCase))
+                            sawBootstrapRestart = true;
+                        if (line.Contains("No subscription", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("Disk write failure", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("Missing file permissions", StringComparison.OrdinalIgnoreCase))
+                            sawNonRetryableError = true;
+
+                        var m = progressRegex.Match(line);
+                        if (m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture, out var v))
+                            pct = (int)Math.Clamp(v, 0, 100);
+
+                        var now = DateTime.UtcNow;
+                        if (string.Equals(lastRecord, line, StringComparison.Ordinal) && now - lastRecordAt < TimeSpan.FromSeconds(1)) emit = false;
+                        else { lastRecord = line; lastRecordAt = now; }
+                    }
+                    if (emit) onLine(line, pct);
+                }
+
+                if (!p.Start()) return (false, -1);
+                var stdoutTask = PumpOutputAsync(p.StandardOutput, HandleRecord, ct);
+                var stderrTask = PumpOutputAsync(p.StandardError, HandleRecord, ct);
+
+                try
+                {
+                    await p.WaitForExitAsync(ct);
+                    await Task.WhenAll(stdoutTask, stderrTask);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { p.Kill(true); } catch { }
+                    try { await Task.WhenAll(stdoutTask, stderrTask); } catch { }
+                    return (false, -2);
+                }
+
+                lastExitCode = p.ExitCode;
+                bool success;
+                bool hardError;
+                bool activity;
+                bool bootstrapRestart;
+                bool nonRetryableError;
+                bool stateSix;
                 lock (stateGate)
                 {
-                    if (line.Contains($"Success! App '{appId}'", StringComparison.OrdinalIgnoreCase)) sawSuccess = true;
-                    if (line.Contains("Update state", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("downloading", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("verifying", StringComparison.OrdinalIgnoreCase)) sawAppUpdateActivity = true;
-                    if (line.Contains("ERROR!", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("No subscription", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("Disk write failure", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("Missing file permissions", StringComparison.OrdinalIgnoreCase)) sawHardError = true;
-                    if (line.Contains("Update complete, launching", StringComparison.OrdinalIgnoreCase))
-                        sawBootstrapRestart = true;
-                    if (line.Contains("No subscription", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("Disk write failure", StringComparison.OrdinalIgnoreCase) ||
-                        line.Contains("Missing file permissions", StringComparison.OrdinalIgnoreCase))
-                        sawNonRetryableError = true;
-
-                    var m = progressRegex.Match(line);
-                    if (m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture, out var v))
-                        pct = (int)Math.Clamp(v, 0, 100);
-
-                    var now = DateTime.UtcNow;
-                    if (string.Equals(lastRecord, line, StringComparison.Ordinal) && now - lastRecordAt < TimeSpan.FromSeconds(1)) emit = false;
-                    else { lastRecord = line; lastRecordAt = now; }
+                    success = sawSuccess;
+                    hardError = sawHardError;
+                    activity = sawAppUpdateActivity;
+                    bootstrapRestart = sawBootstrapRestart;
+                    nonRetryableError = sawNonRetryableError;
+                    stateSix = sawStateSix;
                 }
-                if (emit) onLine(line, pct);
+
+                if (success)
+                {
+                    if (lastExitCode != 0)
+                        onLine($"SteamCMD reported success despite exit code {lastExitCode}; verifying files on disk…", null);
+                    return (true, lastExitCode);
+                }
+
+                // SteamCMD's own updater can restart itself with exit 7 after an
+                // app_update attempt emitted "Error! App ... state is 0x6".
+                // That transient app error must not suppress the single bootstrap
+                // retry. Never retry known permission or subscription failures.
+                if (attempt == 1 && manifestBackup is null && lastExitCode == 7 &&
+                    bootstrapRestart && !nonRetryableError)
+                {
+                    onLine("SteamCMD updated itself and exited with code 7; retrying the game update once…", null);
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
+                    catch (OperationCanceledException) { return (false, -2); }
+                    continue;
+                }
+
+                if (manifestBackup is null && attempt < maxAttempts &&
+                    lastExitCode == 8 && stateSix && !nonRetryableError && !ct.IsCancellationRequested)
+                {
+                    manifestBackup = recovery?.TryBackup(line => onLine(line, null));
+                    if (manifestBackup is not null) continue;
+                }
+
+                if (hardError) return (false, lastExitCode);
+
+                if (attempt == 1 && manifestBackup is null && (lastExitCode == 7 || !activity))
+                {
+                    var reason = lastExitCode == 7
+                        ? "SteamCMD bootstrap exited with code 7"
+                        : "SteamCMD exited before a completed app_update was observed";
+                    onLine(reason + "; retrying once after bootstrap initialization…", null);
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
+                    catch (OperationCanceledException) { return (false, -2); }
+                    continue;
+                }
+
+                // Exit code 0 by itself is not proof the game files were updated.
+                // Require SteamCMD's explicit success marker for this App ID.
+                if (lastExitCode == 0)
+                    onLine($"SteamCMD exited without confirming App '{appId}' installation.", null);
+                return (false, lastExitCode);
             }
 
-            if (!p.Start()) return (false, -1);
-            var stdoutTask = PumpOutputAsync(p.StandardOutput, HandleRecord, ct);
-            var stderrTask = PumpOutputAsync(p.StandardError, HandleRecord, ct);
-
-            try
-            {
-                await p.WaitForExitAsync(ct);
-                await Task.WhenAll(stdoutTask, stderrTask);
-            }
-            catch (OperationCanceledException)
-            {
-                try { p.Kill(true); } catch { }
-                try { await Task.WhenAll(stdoutTask, stderrTask); } catch { }
-                return (false, -2);
-            }
-
-            lastExitCode = p.ExitCode;
-            bool success;
-            bool hardError;
-            bool activity;
-            bool bootstrapRestart;
-            bool nonRetryableError;
-            lock (stateGate)
-            {
-                success = sawSuccess;
-                hardError = sawHardError;
-                activity = sawAppUpdateActivity;
-                bootstrapRestart = sawBootstrapRestart;
-                nonRetryableError = sawNonRetryableError;
-            }
-
-            if (success)
-            {
-                if (lastExitCode != 0)
-                    onLine($"SteamCMD reported success despite exit code {lastExitCode}; verifying files on disk…", null);
-                return (true, lastExitCode);
-            }
-
-            // SteamCMD's own updater can restart itself with exit 7 after an
-            // app_update attempt emitted "Error! App ... state is 0x6".
-            // That transient app error must not suppress the single bootstrap
-            // retry. Never retry known permission or subscription failures.
-            if (attempt < maxAttempts && lastExitCode == 7 &&
-                bootstrapRestart && !nonRetryableError)
-            {
-                onLine("SteamCMD updated itself and exited with code 7; retrying the game update once…", null);
-                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
-                catch (OperationCanceledException) { return (false, -2); }
-                continue;
-            }
-
-            if (hardError) return (false, lastExitCode);
-
-            if (attempt < maxAttempts && (lastExitCode == 7 || !activity))
-            {
-                var reason = lastExitCode == 7
-                    ? "SteamCMD bootstrap exited with code 7"
-                    : "SteamCMD exited before a completed app_update was observed";
-                onLine(reason + "; retrying once after bootstrap initialization…", null);
-                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); }
-                catch (OperationCanceledException) { return (false, -2); }
-                continue;
-            }
-
-            // Exit code 0 by itself is not proof the game files were updated.
-            // Require SteamCMD's explicit success marker for this App ID.
-            if (lastExitCode == 0)
-                onLine($"SteamCMD exited without confirming App '{appId}' installation.", null);
             return (false, lastExitCode);
         }
-
-        return (false, lastExitCode);
+        finally
+        {
+            if (manifestBackup is not null)
+                SteamCmdManifestRecovery.RestoreIfMissing(manifestBackup, line => onLine(line, null));
+        }
     }
 }
