@@ -31,7 +31,7 @@ public sealed class WindroseConfigTests
                 var path = Path.Combine(root, "R5", "Saved", "SaveProfiles", "Default", "RocksDB_v2", version,
                     "Worlds", worldId, "WorldDescription.json");
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path, $$$"""{"WorldDescription":{"IslandId":"{{{worldId}}}","WorldName":"Test world","WorldPresetType":"Medium","WorldSettings":{"UnknownVendorSetting":true}}}""");
+                File.WriteAllText(path, $$$$"""{"WorldDescription":{"IslandId":"{{{{worldId}}}}","WorldName":"Test world","WorldPresetType":"Medium","WorldSettings":{"UnknownVendorSetting":true}}}""");
                 return path;
             }
             var older = World("0.9.0");
