@@ -47,6 +47,11 @@ public sealed class RelayStateStore
         }
     }
 
+    public int Count
+    {
+        get { lock (_gate) return _routes.Length; }
+    }
+
     public RelayRouteDefinition[] Snapshot()
     {
         lock (_gate) return _routes.ToArray();

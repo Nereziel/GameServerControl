@@ -1,0 +1,48 @@
+name: Relay resource profile
+
+on:
+  pull_request:
+    paths:
+      - 'src/GameServerControl.Relay/**'
+      - 'scripts/measure-relay.py'
+      - '.github/workflows/relay-profile.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-profile-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    name: Linux Relay baseline vs candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish equivalent self-contained Linux packages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/relay-baseline" "$BASE_SHA"
+          dotnet publish "$RUNNER_TEMP/relay-baseline/src/GameServerControl.Relay" -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/relay-old"
+          dotnet publish src/GameServerControl.Relay -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/relay-new"
+      - name: Compare Relay RAM, CPU and idempotent API using isolated fake firewall
+        run: |
+          # Change forwarding only in a disposable network namespace.
+          # The Relay's configured fake iptables tools never modify host rules.
+          sudo unshare --net bash -c '
+            set -e
+            ip link set lo up
+            sysctl -qw net.ipv4.ip_forward=1
+            exec runuser -u "$SUDO_USER" -- python3 "$1" --baseline "$2" --candidate "$3"
+          ' _ "$PWD/scripts/measure-relay.py" "$RUNNER_TEMP/relay-old/GameServerControl.Relay" "$RUNNER_TEMP/relay-new/GameServerControl.Relay" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
 using GameServerControl.Relay;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using GameServerControl.Shared;
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -15,10 +16,14 @@ if (!OperatingSystem.IsLinux())
 
 var bind = builder.Configuration["Relay:Bind"] ?? "http://127.0.0.1:5100";
 builder.WebHost.UseUrls(bind);
+// The HTTP API is control-plane only; game packets do not use Kestrel.
+builder.Services.Configure<SocketTransportOptions>(options => options.IOQueueCount = 1);
 
 var apiToken = builder.Configuration["Relay:ApiToken"] ?? "";
 if (apiToken.Length < 24)
     throw new InvalidOperationException("Relay:ApiToken must be configured with at least 24 characters.");
+
+var expectedBytes = Encoding.UTF8.GetBytes(apiToken);
 
 builder.Services.ConfigureHttpJsonOptions(o =>
 {
@@ -33,13 +38,7 @@ var app = builder.Build();
 
 app.Use(async (ctx, next) =>
 {
-    var header = ctx.Request.Headers.Authorization.ToString();
-    var supplied = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
-        ? header[7..].Trim()
-        : "";
-    var expectedBytes = Encoding.UTF8.GetBytes(apiToken);
-    var suppliedBytes = Encoding.UTF8.GetBytes(supplied);
-    if (expectedBytes.Length != suppliedBytes.Length || !CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes))
+    if (!IsAuthorized(ctx.Request.Headers.Authorization.ToString(), expectedBytes))
     {
         ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
         await ctx.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
@@ -50,15 +49,19 @@ app.Use(async (ctx, next) =>
 
 var mutationGate = app.Services.GetRequiredService<RelayStateStore>().MutationGate;
 
-app.MapGet("/api/health", (RelayStateStore store, IptablesRelay iptables) => Results.Ok(new
+app.MapGet("/api/health", (RelayStateStore store, IptablesRelay iptables) =>
 {
-    ok = iptables.IpForwardingEnabled(),
-    ipForwarding = iptables.IpForwardingEnabled(),
-    publicInterface = iptables.PublicInterface,
-    tailscaleInterface = iptables.TailscaleInterface,
-    routeSets = store.Snapshot().Length,
-    ts = DateTimeOffset.UtcNow
-}));
+    var forwarding = iptables.IpForwardingEnabled();
+    return Results.Ok(new
+    {
+        ok = forwarding,
+        ipForwarding = forwarding,
+        publicInterface = iptables.PublicInterface,
+        tailscaleInterface = iptables.TailscaleInterface,
+        routeSets = store.Count,
+        ts = DateTimeOffset.UtcNow
+    });
+});
 
 app.MapGet("/api/routes", (RelayStateStore store) => Results.Ok(store.Snapshot()));
 app.MapGet("/api/routes/{serverId}", (string serverId, RelayStateStore store) =>
@@ -80,12 +83,21 @@ app.MapPut("/api/routes/{serverId}", async (string serverId, RelayRouteDefinitio
     {
         if (app.Lifetime.ApplicationStopping.IsCancellationRequested)
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-        var routes = store.Snapshot()
-            .Where(r => !string.Equals(r.ServerId, serverId, StringComparison.OrdinalIgnoreCase))
-            .Append(definition)
-            .ToArray();
         try
         {
+            var existing = store.Get(serverId);
+            if (existing is not null && RelayRouteEquality.Same(existing, definition))
+            {
+                // Agent reconnects can resend the same desired route. Keep the
+                // persisted state untouched but still verify and repair drift.
+                await iptables.EnsureAsync(store.Snapshot(), ct);
+                return Results.Ok(definition);
+            }
+
+            var routes = store.Snapshot()
+                .Where(r => !string.Equals(r.ServerId, serverId, StringComparison.OrdinalIgnoreCase))
+                .Append(definition)
+                .ToArray();
             await iptables.RebuildAsync(routes, ct);
             store.Replace(routes);
             return Results.Ok(definition);
@@ -119,3 +131,16 @@ app.MapDelete("/api/routes/{serverId}", async (string serverId, RelayStateStore 
 });
 
 app.Run();
+
+static bool IsAuthorized(string header, byte[] expected)
+{
+    var value = header.AsSpan();
+    if (!value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return false;
+    var token = value[7..].Trim();
+    if (Encoding.UTF8.GetByteCount(token) != expected.Length) return false;
+    // Most tokens are short ASCII; do not allocate another byte array for
+    // every health request. Large configured tokens use bounded heap storage.
+    Span<byte> supplied = expected.Length <= 256 ? stackalloc byte[expected.Length] : new byte[expected.Length];
+    Encoding.UTF8.GetBytes(token, supplied);
+    return CryptographicOperations.FixedTimeEquals(expected, supplied);
+}

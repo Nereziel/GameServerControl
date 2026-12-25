@@ -258,12 +258,25 @@ Relay game traffic stays in the Linux kernel's netfilter datapath; the .NET
 service manages configuration and health only. Every 30 seconds the Relay
 compares a single `iptables-save` ruleset snapshot with its last verified
 snapshot instead of spawning separate `iptables -C` checks for every rule.
+Packet/byte counters on chain declarations and timestamp comments are ignored;
+rule order, policies, and actual rules remain part of the comparison. A route
+rebuild establishes a new baseline immediately, and repeated identical PUTs
+verify drift without rewriting the state file or flushing chains.
 If the ruleset changes (including after UFW reload), it runs the original
 full checks to restore missing managed rules. Route updates still apply
 immediately. If `iptables-save` is absent or uses a different backend
 (`legacy` vs `nf_tables`), the Relay falls back to the original full
 checks. An alternative binary can be configured with
 `Relay:IptablesSavePath`.
+
+The Relay uses workstation GC with a moderate memory-conservation setting
+and a single Kestrel I/O queue. These defaults are specific to its small
+control API; game packet throughput, Agent settings, TLS support, and firewall
+recovery cadence are unchanged. Compare resource usage using
+`scripts/measure-relay.py` with two self-contained Linux packages and fake
+firewall commands in a disposable network namespace. The Relay profile CI
+runs this comparison on Relay changes. RSS includes mapped/shared pages;
+PSS is a better estimate of the process's proportional memory usage.
 
 ## Multiple physical computers (Multi-Agent)
 
