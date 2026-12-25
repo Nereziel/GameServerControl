@@ -19,6 +19,20 @@ public static class WindowsFirewall
         error = null;
         if (!OperatingSystem.IsWindows()) return true;
 
+        if (ZomboidLayout.Supports(def))
+        {
+            // The bundled JVM also hosts RCON. Never allow all inbound ports of it.
+            RemoveProgramRules(def.Id,out _);
+            var ports = ZomboidFirewallPorts(def);
+            if (ports.Length != 2) { error="Project Zomboid needs two UDP game ports."; return false; }
+            var java = ZomboidLauncher.Java(def.GuestWorkingDir);
+            var first=AddRule(RuleName(def.Id,true),"in",java,ports[0]);
+            var second=AddRule(RuleName(def.Id,true)+" 2","in",java,ports[1]);
+            var outgoing=AddRule(RuleName(def.Id,false),"out",java);
+            if(first.Ok && second.Ok && outgoing.Ok) return true;
+            error=string.Join(" | ",new[]{first.Error,second.Error,outgoing.Error}.Where(x=>!string.IsNullOrWhiteSpace(x)));
+            return false;
+        }
         var applicable = def.HostingMode == HostingMode.BareMetal
             && !string.IsNullOrWhiteSpace(def.GuestExePath)
             && string.Equals(Path.GetExtension(def.GuestExePath), ".exe", StringComparison.OrdinalIgnoreCase);
@@ -61,6 +75,7 @@ public static class WindowsFirewall
 
         var a = DeleteRule(RuleName(serverId, inbound: true));
         var b = DeleteRule(RuleName(serverId, inbound: false));
+        DeleteRule(RuleName(serverId, inbound: true) + " 2");
         if (a.Ok && b.Ok) return true;
         error = string.Join(" | ", new[] { a.Error, b.Error }.Where(x => !string.IsNullOrWhiteSpace(x)));
         return false;
@@ -68,6 +83,11 @@ public static class WindowsFirewall
 
     private static string RuleName(string id, bool inbound)
         => Prefix + id + (inbound ? " - Inbound" : " - Outbound");
+
+    public static NetworkPort[] ZomboidFirewallPorts(ServerDef def) => !ZomboidLayout.Supports(def) ? [] :
+        (def.NetworkPorts ?? GameProfiles.FindFor(def)?.DefaultPorts ?? [])
+            .Where(p => p.Protocol == NetworkProtocol.Udp && p.Port is >=1 and <=65535 && p.EndPort is null &&
+                (p.Name=="Game"||p.Name=="Direct")).ToArray();
 
     public static NetworkPort? MinecraftFirewallPort(ServerDef def)
     {

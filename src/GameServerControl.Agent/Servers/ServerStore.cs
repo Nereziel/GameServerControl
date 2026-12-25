@@ -99,6 +99,24 @@ public sealed class ServerStore
         }
     }
 
+    public ServerDef SetZomboidRuntime(string id, string[] args, NetworkPort[] ports)
+    {
+        lock (_lock)
+        {
+            var list = LoadAll();
+            var index = list.FindIndex(s => ServerIds.Equals(s.Id, id));
+            if (index < 0) throw new KeyNotFoundException(id);
+            if (!ZomboidLayout.Supports(list[index])) throw new ArgumentException("Not a local Project Zomboid server.");
+            var updated = list[index] with { StartArgs = args, NetworkPorts = ports };
+            Validate(updated);
+            ValidatePortConflicts(updated, list, id);
+            list[index] = updated;
+            SaveAll(list);
+            if (!_registry.Reload()) throw new IOException("Could not reload server settings.");
+            return updated;
+        }
+    }
+
     // A settings edit must read the *latest persisted* definition under the
     // same lock used by full server edits. Never write a stale Registry.Get()
     // snapshot back to disk merely to change the backup retention field.

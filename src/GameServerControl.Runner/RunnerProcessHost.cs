@@ -25,6 +25,17 @@ public sealed class RunnerProcessHost
     private volatile bool _restartDesired;
     private volatile bool _cleanExitObserved;
 
+    private string EffectiveExecutable => _manifest.SteamAppId == ZomboidLayout.AppId ? ZomboidLauncher.Java(_manifest.WorkingDirectory) : _manifest.ExecutablePath;
+
+    private string[] ZomboidArgs()
+    {
+        var def = new ServerDef(_manifest.ServerId, "Project Zomboid", "", GameType.SteamGeneric,
+            EffectiveExecutable, _manifest.WorkingDirectory, _manifest.Arguments, [], ZomboidLayout.AppId, null, null,
+            HostingMode: HostingMode.BareMetal);
+        var args = ZomboidLayout.SetArg(_manifest.Arguments, "-cachedir", ZomboidLayout.Data(def));
+        return ZomboidLayout.SetArg(args, "-servername", ZomboidLayout.Profile(def));
+    }
+
     public bool RestartDesired => _restartDesired && !_cleanExitObserved;
 
     public RunnerProcessHost(RunnerManifest manifest, ILogger<RunnerProcessHost> logger)
@@ -46,7 +57,7 @@ public sealed class RunnerProcessHost
 
         try
         {
-            if (!File.Exists(_manifest.ExecutablePath))
+            if (!File.Exists(EffectiveExecutable))
                 return new RunnerResponse(false, $"Configured executable is missing or not accessible to the Runner service account: {_manifest.ExecutablePath}.");
             if (!Directory.Exists(_manifest.WorkingDirectory))
                 return new RunnerResponse(false, "Working directory not found.");
@@ -54,7 +65,7 @@ public sealed class RunnerProcessHost
             var interactive = _manifest.InteractiveConsole;
             var psi = new ProcessStartInfo
             {
-                FileName = _manifest.ExecutablePath,
+                FileName = EffectiveExecutable,
                 WorkingDirectory = _manifest.WorkingDirectory,
                 UseShellExecute = !interactive,
                 RedirectStandardInput = interactive,
@@ -63,7 +74,10 @@ public sealed class RunnerProcessHost
                 CreateNoWindow = interactive,
                 WindowStyle = interactive ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Minimized
             };
-            foreach (var argument in _manifest.Arguments) psi.ArgumentList.Add(argument);
+            var arguments = _manifest.SteamAppId == ZomboidLayout.AppId
+                ? ZomboidLauncher.Arguments(File.ReadAllText(Path.Combine(_manifest.WorkingDirectory, "StartServer64.bat")), ZomboidArgs())
+                : _manifest.Arguments;
+            foreach (var argument in arguments) psi.ArgumentList.Add(argument);
 
             var process = Process.Start(psi);
             if (process is null) return new RunnerResponse(false, "Process.Start returned null.");
@@ -100,12 +114,12 @@ public sealed class RunnerProcessHost
                 catch { }
             }
 
-            var name = Path.GetFileNameWithoutExtension(_manifest.ExecutablePath);
+            var name = Path.GetFileNameWithoutExtension(EffectiveExecutable);
             foreach (var process in Process.GetProcessesByName(name))
             {
                 try
                 {
-                    if (PathsEqual(process.MainModule?.FileName, _manifest.ExecutablePath))
+                    if (PathsEqual(process.MainModule?.FileName, EffectiveExecutable))
                         return Task.FromResult(new RunnerResponse(true, Pid: process.Id, InputAvailable: false));
                 }
                 catch { }
@@ -145,6 +159,14 @@ public sealed class RunnerProcessHost
             Interlocked.Exchange(ref _pendingExtras, CaptureOwnedExtras(process));
             if (!force)
             {
+                if (_manifest.SteamAppId == ZomboidLayout.AppId && ResolveAttachedProcess() is not null)
+                {
+                    var sent = await SendConsoleInputAsync("quit", ct);
+                    if (sent.Ok && await WaitForExitAsync(process, TimeSpan.FromSeconds(60), ct)) return new RunnerResponse(true);
+                    return new RunnerResponse(false, "Project Zomboid did not shut down cleanly; use Force stop only if necessary.");
+                }
+                if (_manifest.SteamAppId == ZomboidLayout.AppId)
+                    return new RunnerResponse(false, "No attached Project Zomboid console. Use RCON quit or Force stop.");
                 if (_manifest.SteamAppId == "896660" && await TrySendValheimInterruptAsync(process, ct))
                 {
                     if (await WaitForExitAsync(process, ValheimGracefulStopTimeout, ct))
@@ -202,7 +224,7 @@ public sealed class RunnerProcessHost
             if (process.HasExited) return new RunnerResponse(false, "Console process has exited.");
             await process.StandardInput.WriteLineAsync(input.Trim());
             await process.StandardInput.FlushAsync();
-            RecordConsole("stdin", "> " + input.Trim());
+            RecordConsole("stdin", _manifest.SteamAppId == ZomboidLayout.AppId ? "> [command sent]" : "> " + input.Trim());
             return new RunnerResponse(true, Pid: process.Id, InputAvailable: true);
         }
         catch (Exception ex)

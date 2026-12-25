@@ -330,3 +330,4 @@ try {
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
+await import('./test-zomboid-management-ui.mjs');

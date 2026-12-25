@@ -14,6 +14,7 @@ public sealed class GameConfigFactory
         if (def.GameType == GameType.SteamGeneric && def.SteamAppId == "4019830")
             return _sp.GetRequiredService<DragonwildsConfig>();
 
+        if (ZomboidLayout.Supports(def)) return _sp.GetRequiredService<ZomboidConfig>();
         var schema = ConfigSchemas.For(def);
         return schema?.Key switch
         {

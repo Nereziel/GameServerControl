@@ -170,10 +170,13 @@ public static class GameProfiles
             Installable: true, EstimatedSize: "~12 GB",
             DefaultPorts: new[]{ new NetworkPort("Game / API", NetworkProtocol.Udp, 7777), new NetworkPort("Game / API", NetworkProtocol.Tcp, 7777), new NetworkPort("Reliable messaging", NetworkProtocol.Tcp, 8888) }),
 
-        new("zomboid", "Project Zomboid", "🧟", GameType.SteamGeneric, "380870", "ProjectZomboid", "StartServer64.bat",
-            new[]{ @"-cachedir={root}\data", "-servername", "GameServerControl" },
-            new[]{ @"{root}\data" }, null, Basic,
-            Notes: "-cachedir keeps configuration, saves and logs under the server folder.", Installable: true, EstimatedSize: "~1 GB"),
+        new("zomboid", "Project Zomboid", "🧟", GameType.SteamGeneric, "380870", "ProjectZomboid", @"jre64\bin\java.exe",
+            new[]{ @"-cachedir={root}\data", "-servername", "GameServerControl", "-gsc-memory-mb=4096" },
+            new[]{ @"{root}\data" }, null,
+            new GameCapabilities(ManagedConfig: true, Mods: true, Rcon: true, PlayerManagement: true, HyperV: false, ScheduledTask: false, ConsoleMode: GameConsoleMode.Stdin),
+            DefaultRconPort: 27015, Notes: "Windows native bundled Java, isolated data folder. Start once to generate the active profile; use the console for initial administrator setup. Stop before editing or backing up. Workshop downloads are performed by the game at startup.",
+            Installable: true, EstimatedSize: "~10 GB", WindowsOnlyInstallation: true,
+            DefaultPorts: new[]{ new NetworkPort("Game", NetworkProtocol.Udp, 16261), new NetworkPort("Direct", NetworkProtocol.Udp, 16262) }),
 
         new("vrising", "V Rising", "🩸", GameType.SteamGeneric, "1829350", "VRising", "VRisingServer.exe",
             new[]{ "-persistentDataPath", @"{root}\data", "-serverName", "My V Rising Server", "-saveName", "world1", "-logFile", @"{root}\logs\VRisingServer.log" },

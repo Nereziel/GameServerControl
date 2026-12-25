@@ -140,6 +140,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<UpdateChecker>());
 builder.Services.AddSingleton<ValheimConfig>();
 builder.Services.AddSingleton<PalworldConfig>();
 builder.Services.AddSingleton<WindroseConfig>();
+builder.Services.AddSingleton<ZomboidConfig>();
+builder.Services.AddSingleton<ZomboidManagement>();
+builder.Services.AddSingleton<IDynamicSchemaExtension>(sp => sp.GetRequiredService<ZomboidConfig>());
 builder.Services.AddSingleton<SatisfactoryConfig>();
 builder.Services.AddSingleton<DragonwildsConfig>();
 builder.Services.AddSingleton<GameServerControl.Agent.Admin.SatisfactoryAdminClient>();
@@ -173,6 +176,7 @@ builder.Services.AddHttpClient("minecraft-modding", client =>
 builder.Services.AddSingleton<GameServerControl.Agent.Mods.ModManagerRegistry>();
 builder.Services.AddSingleton<SourceRconClient>();
 builder.Services.AddSingleton<IGameRcon, PalworldRcon>();
+builder.Services.AddSingleton<IGameRcon, ZomboidRcon>();
 builder.Services.AddSingleton<RconService>();
 builder.Services.AddSingleton<LogTailService>();
 
@@ -582,6 +586,7 @@ api.MapDelete("/servers/{id}/relay", async (string id, ServerRegistry reg, Publi
         Results.Accepted(value: new { code = "relay_cleanup_pending", message = "Public relay cleanup is queued for retry." });
 }).WithServerLifecycleGate();
 
+api.MapZomboid();
 api.MapGet("/servers/{id}/config", async (
     string id,
     HttpContext ctx,
@@ -748,12 +753,18 @@ api.MapPost("/servers/{id}/rcon/command", async (string id, RconCommandRequest r
     return Results.Ok(result);
 });
 
-api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, LocalProcessService local, CancellationToken ct) =>
+api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, LocalProcessService local, ZomboidManagement zomboid, CancellationToken ct) =>
 {
     var def = reg.Get(id);
     if (def is null) return Results.NotFound();
     var handler = factory.For(def);
     if (handler is null) return Results.BadRequest(new { error = "No config handler for this game." });
+    if (handler is ZomboidConfig)
+    {
+        try { await zomboid.SaveAsync(def, values ?? new(), ct); return Results.Ok(new { written = true }); }
+        catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+        catch (Exception ex) when (ex is ArgumentException or IOException) { return Results.BadRequest(new { error = ex.Message }); }
+    }
     if (handler is WindroseConfig && def.HostingMode == HostingMode.BareMetal)
     {
         var (ok, pid) = await local.ObserveProcessAsync(def, ct);

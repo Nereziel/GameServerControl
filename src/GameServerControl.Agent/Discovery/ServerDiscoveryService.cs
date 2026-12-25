@@ -50,7 +50,7 @@ public sealed class ServerDiscoveryService
         new("ark-asa",       "ARK: Survival Ascended",   "2430930",  @"ShooterGame\Binaries\Win64\ArkAscendedServer.exe",         "ShooterGame/Binaries/Linux/ArkAscendedServer"),
         new("ark-se",        "ARK: Survival Evolved",    "376030",   @"ShooterGame\Binaries\Win64\ShooterGameServer.exe",         "ShooterGame/Binaries/Linux/ShooterGameServer"),
         new("rust",          "Rust",                     "258550",   "RustDedicated.exe",                                         "RustDedicated"),
-        new("zomboid",       "Project Zomboid",          "380870",   "StartServer64.bat",                                         "start-server.sh"),
+        new("zomboid",       "Project Zomboid",          "380870",   @"jre64\bin\java.exe",                                        "start-server.sh"),
         new("7dtd",          "7 Days to Die",            "294420",   "7DaysToDieServer.exe",                                      "startserver.sh"),
         new("terraria",      "Terraria",                 "105600",   "TerrariaServer.exe",                                        "TerrariaServer.bin.x86_64"),
         new("dst",           "Don't Starve Together",    "343050",   @"bin\dontstarve_dedicated_server_nullrenderer.exe",         "bin64/dontstarve_dedicated_server_nullrenderer"),

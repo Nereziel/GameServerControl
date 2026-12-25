@@ -26,6 +26,7 @@ public sealed class ServerOrchestrator
     private readonly SteamCmdManager _steamCmd;
     private readonly DragonwildsConfig _dragonwildsConfig;
     private readonly BackupService _backups;
+    private readonly ServerStore _store;
     private readonly IConfiguration _cfg;
     private readonly ILogger<ServerOrchestrator> _logger;
 
@@ -42,6 +43,7 @@ public sealed class ServerOrchestrator
         SteamCmdManager steamCmd,
         DragonwildsConfig dragonwildsConfig,
         BackupService backups,
+        ServerStore store,
         ServerLifecycleGate lifecycleGate,
         IConfiguration cfg,
         ILogger<ServerOrchestrator> logger)
@@ -58,6 +60,7 @@ public sealed class ServerOrchestrator
         _steamCmd = steamCmd;
         _dragonwildsConfig = dragonwildsConfig;
         _backups = backups;
+        _store = store;
         _lifecycleGate = lifecycleGate;
         _cfg = cfg;
         _logger = logger;
@@ -340,6 +343,18 @@ public sealed class ServerOrchestrator
             return new ActionResult(true, $"Already running (pid={pidAlready})", corr);
         }
 
+        if (ZomboidLayout.Supports(def))
+        {
+            if (!OperatingSystem.IsWindows()) return StartFailure(def.Id,corr,"Managed Project Zomboid launch requires Windows.");
+            if (!alreadyOk) return StartFailure(def.Id,corr,"Could not verify that Project Zomboid is stopped.");
+            try
+            {
+                var ports = ZomboidManagement.Ports(ZomboidConfig.ReadIni(def));
+                if (!(def.NetworkPorts ?? []).SequenceEqual(ports)) def = _store.SetZomboidRuntime(def.Id,def.StartArgs,ports);
+            }
+            catch(Exception ex) when(ex is ArgumentException or IOException or InvalidOperationException)
+            { return StartFailure(def.Id,corr,ex.Message); }
+        }
         await LogAsync(def.Id, "orch", "Launching " + def.GuestExePath);
         var (started, pid, err) = await _local.StartProcessAsync(def, ct);
         if (!started) return StartFailure(def.Id, corr, ExplainLaunchError(err));

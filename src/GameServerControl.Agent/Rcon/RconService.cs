@@ -28,6 +28,14 @@ public sealed class RconService
 
     public async Task<(string host, int port, string password)> ResolveAsync(ServerDef def, CancellationToken ct)
     {
+        if (ZomboidLayout.Supports(def))
+        {
+            var ini = GameServerControl.Agent.Config.ZomboidConfig.ReadIni(def);
+            if (!int.TryParse(ini.GetValueOrDefault("RCONPort"), out var localPort) || localPort is < 1 or > 65535 ||
+                string.IsNullOrEmpty(ini.GetValueOrDefault("RCONPassword")))
+                throw new InvalidOperationException("Set RCONPort and RCONPassword in Project Zomboid game settings, then restart.");
+            return ("127.0.0.1", localPort, ini["RCONPassword"]);
+        }
         if (def.RconPort is null || def.RconPort.Value <= 0)
             throw new InvalidOperationException("RCON port is not set for this server.");
         if (string.IsNullOrEmpty(def.RconPassword))
