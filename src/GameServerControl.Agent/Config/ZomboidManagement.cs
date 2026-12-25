@@ -108,6 +108,7 @@ public sealed class ZomboidManagement(ZomboidConfig config, BackupService backup
                 if (!File.Exists(from)) continue;
                 var to=ZomboidLayout.ConfigFile(def,name,suffix);
                 File.Copy(from,to,false); copied.Add(to);
+                if(suffix=="_spawnregions.lua") RewriteSpawnReference(to,current.Name,name);
             }
         }
         catch { foreach(var path in copied) File.Delete(path); throw; }
@@ -182,6 +183,14 @@ public sealed class ZomboidManagement(ZomboidConfig config, BackupService backup
         // Empty archived folders are ignored by the list. Do not recursively delete unknown files.
     }
 
+    private static void RewriteSpawnReference(string path,string oldName,string newName)
+    {
+        if(!File.Exists(path))return;
+        var old=File.ReadAllText(path);
+        var updated=old.Replace("\""+oldName+"_spawnpoints.lua\"","\""+newName+"_spawnpoints.lua\"",StringComparison.Ordinal)
+            .Replace("'"+oldName+"_spawnpoints.lua'","'"+newName+"_spawnpoints.lua'",StringComparison.Ordinal);
+        if(updated!=old) ZomboidConfig.AtomicWrite(path,updated);
+    }
     public async Task RenameAsync(ServerDef def,string name,string newName,CancellationToken ct)
     {
         var world=Find(def,name);
@@ -196,12 +205,14 @@ public sealed class ZomboidManagement(ZomboidConfig config, BackupService backup
                 if (Directory.Exists(source)) Directory.Move(source,target); else File.Move(source,target);
                 moved.Add((source,target));
             }
+            RewriteSpawnReference(ZomboidLayout.ConfigFile(def,newName,"_spawnregions.lua"),world.Name,newName);
             if(world.Active) store.SetZomboidRuntime(def.Id,ZomboidLayout.SetArg(def.StartArgs,"-servername",newName),Ports(ZomboidConfig.ReadIni(def,newName)));
         }
         catch
         {
             foreach(var (source,target) in moved.AsEnumerable().Reverse())
                 if (Directory.Exists(target)) Directory.Move(target,source); else File.Move(target,source);
+            RewriteSpawnReference(ZomboidLayout.ConfigFile(def,world.Name,"_spawnregions.lua"),newName,world.Name);
             throw;
         }
     }
@@ -272,6 +283,28 @@ public sealed class ZomboidManagement(ZomboidConfig config, BackupService backup
             throw;
         }
         finally { if(Directory.Exists(stage)) Directory.Delete(stage,true); }
+    }
+
+    public async Task SetSpawnAsync(ServerDef def,ZomboidSpawnConfig.Files files,CancellationToken ct)
+    {
+        if(files.Regions is null||files.Points is null) throw new ArgumentException("Both spawn text fields are required.");
+        var old=ZomboidSpawnConfig.Read(def);
+        // Existing custom, nonliteral files can remain untouched; new edits must be literal.
+        if(files.Regions!=old.Regions) ZomboidSpawnConfig.Validate(files.Regions,"SpawnRegions");
+        if(files.Points!=old.Points) ZomboidSpawnConfig.Validate(files.Points,"SpawnPoints");
+        await SafetyAsync(def,ct);
+        var name=ZomboidLayout.Profile(def);
+        var regions=ZomboidLayout.ConfigFile(def,name,"_spawnregions.lua");
+        var points=ZomboidLayout.ConfigFile(def,name,"_spawnpoints.lua");
+        var existed=File.Exists(regions);
+        if(files.Regions!=old.Regions) ZomboidConfig.AtomicWrite(regions,files.Regions);
+        try { if(files.Points!=old.Points) ZomboidConfig.AtomicWrite(points,files.Points); }
+        catch
+        {
+            if(files.Regions!=old.Regions)
+            { if(existed) ZomboidConfig.AtomicWrite(regions,old.Regions); else File.Delete(regions); }
+            throw;
+        }
     }
 
     public static Workshop GetWorkshop(ServerDef def)

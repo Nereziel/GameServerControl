@@ -109,6 +109,7 @@ public sealed class ServerStore
             if (!ZomboidLayout.Supports(list[index])) throw new ArgumentException("Not a local Project Zomboid server.");
             var updated = list[index] with { StartArgs = args, NetworkPorts = ports };
             Validate(updated);
+            ValidateReservationConflict(updated, null);
             ValidatePortConflicts(updated, list, id);
             list[index] = updated;
             SaveAll(list);

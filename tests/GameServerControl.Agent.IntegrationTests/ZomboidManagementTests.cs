@@ -1,5 +1,6 @@
 using GameServerControl.Agent.Config;
 using GameServerControl.Agent.Rcon;
+using GameServerControl.Agent.Networking;
 using GameServerControl.Agent.Servers;
 using GameServerControl.Shared;
 using Microsoft.AspNetCore.Hosting;
@@ -71,6 +72,10 @@ public sealed class ZomboidManagementTests
         using(var response=await client.PostAsJsonAsync(api+"/zomboid/worlds/archive",new{name="First"}))
             Assert.True(response.IsSuccessStatusCode,await response.Content.ReadAsStringAsync());
         Assert.False(Directory.Exists(save));
+        var archived=Assert.Single(ZomboidManagement.Archived(registry.Get(def.Id)!));
+        using(var response=await client.PostAsJsonAsync(api+"/zomboid/worlds/restore",new{name=archived.Key}))
+            Assert.True(response.IsSuccessStatusCode,await response.Content.ReadAsStringAsync());
+        Assert.True(Directory.Exists(save));
         var restored=await backups.RestoreAsync(def.Id,archive.CheckpointName);
         Assert.True(restored.Success,restored.Message);
         Assert.Equal("original",File.ReadAllText(Path.Combine(save,"map.bin")));
@@ -78,6 +83,43 @@ public sealed class ZomboidManagementTests
         Assert.Equal("First",ZomboidLayout.Profile(registry.Get(def.Id)!));
         Assert.Equal("Original",ZomboidConfig.ReadIni(def)["PublicName"]);
         Assert.Equal(16261,registry.Get(def.Id)!.NetworkPorts![0].Port);
+        var active=registry.Get(def.Id)!;
+        var rcon=factory.Services.GetRequiredService<RconService>();
+        var connection=await rcon.ResolveAsync(active,default);
+        Assert.Equal(("127.0.0.1",27015,"local-secret"),connection);
+        var spawn=new ZomboidSpawnConfig.Files(
+            "function SpawnRegions() return { { name = \"Test\", serverfile = \"First_spawnpoints.lua\" }, } end",
+            "function SpawnPoints() return { unemployed = { { worldX = 1, worldY = 2, posX = 3, posY = 4, posZ = 0 }, }, } end");
+        using(var response=await client.PutAsJsonAsync(api+"/zomboid/spawn",spawn))
+            Assert.True(response.IsSuccessStatusCode,await response.Content.ReadAsStringAsync());
+        Assert.Equal(spawn,ZomboidSpawnConfig.Read(active));
+        using(var response=await client.PutAsJsonAsync(api+"/zomboid/spawn",spawn with { Regions="function SpawnRegions() os.execute('bad') return {} end" }))
+            Assert.Equal(HttpStatusCode.BadRequest,response.StatusCode);
+        Assert.Equal(spawn,ZomboidSpawnConfig.Read(active));
+
+        async Task<HttpResponseMessage> ImportZip(bool unsafePath)
+        {
+            using var memory=new MemoryStream();
+            using(var zip=new ZipArchive(memory,ZipArchiveMode.Create,leaveOpen:true))
+            {
+                void Entry(string path,string content)
+                {
+                    using var writer=new StreamWriter(zip.CreateEntry(path).Open());writer.Write(content);
+                }
+                Entry("Server/Imported.ini","DefaultPort=16261\nUDPPort=16262\n");
+                Entry("Saves/Multiplayer/Imported/map.bin","imported");
+                if(unsafePath)Entry("Saves/Multiplayer/Imported/../bad","bad");
+            }
+            using var form=new MultipartFormDataContent();
+            form.Add(new ByteArrayContent(memory.ToArray()),"file","world.zip");
+            return await client.PostAsync(api+"/zomboid/import",form);
+        }
+        using(var response=await ImportZip(true)) Assert.Equal(HttpStatusCode.BadRequest,response.StatusCode);
+        using(var response=await ImportZip(false)) Assert.True(response.IsSuccessStatusCode,await response.Content.ReadAsStringAsync());
+        using(var response=await ImportZip(false)) Assert.Equal(HttpStatusCode.Conflict,response.StatusCode);
+        Assert.Equal("imported",File.ReadAllText(Path.Combine(data,"Saves","Multiplayer","Imported","map.bin")));
+        Assert.Equal(2,WindowsFirewall.ZomboidFirewallPorts(active).Length);
+
     }
 
     [Fact]
@@ -100,5 +142,7 @@ public sealed class ZomboidManagementTests
         Assert.Throws<ArgumentException>(()=>ZomboidRcon.Quote("bad\nquit"));
         Assert.False(ZomboidLayout.ValidName("../outside"));
         Assert.False(ZomboidLayout.ValidName("NUL"));
+        Assert.Throws<ArgumentException>(()=>ZomboidSpawnConfig.Validate("function SpawnRegions() return { { [\"file\"] = \"../../bad.lua\" } } end","SpawnRegions"));
+
     }
 }

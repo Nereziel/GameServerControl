@@ -58,6 +58,20 @@ public static class ZomboidEndpoints
             catch(InvalidOperationException ex){return Results.Conflict(new {error=ex.Message});}
             catch(Exception ex) when(ex is ArgumentException or IOException or InvalidDataException){return Results.BadRequest(new {error=ex.Message});}
         }).RequireAuthorization("admin").WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(105*1024*1024)).WithServerLifecycleGate();
+        api.MapGet("/servers/{id}/zomboid/spawn",(string id,ServerRegistry registry)=>
+        {
+            var def=registry.Get(id);
+            if(def is null||!ZomboidLayout.Supports(def)) return Results.NotFound();
+            return Results.Ok(ZomboidSpawnConfig.Read(def));
+        }).RequireAuthorization("admin");
+        api.MapPut("/servers/{id}/zomboid/spawn",async (string id,ZomboidSpawnConfig.Files req,ServerRegistry registry,ZomboidManagement management,CancellationToken ct)=>
+        {
+            var def=registry.Get(id);
+            if(def is null||!ZomboidLayout.Supports(def)) return Results.NotFound();
+            try { await management.SetSpawnAsync(def,req,ct); return Results.Ok(new {success=true}); }
+            catch(InvalidOperationException ex){return Results.Conflict(new {error=ex.Message});}
+            catch(Exception ex) when(ex is ArgumentException or IOException){return Results.BadRequest(new {error=ex.Message});}
+        }).RequireAuthorization("admin").WithServerLifecycleGate();
         api.MapGet("/servers/{id}/zomboid/workshop",(string id,ServerRegistry registry)=>
         {
             var def=registry.Get(id);

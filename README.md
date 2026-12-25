@@ -53,7 +53,8 @@ then stop cleanly before configuration and world operations.
 
 - **Game settings:** dynamic editor for generated profile INI and literal
   SandboxVars.lua fields, including new keys shipped by the installed version.
-  Java heap size is editable in MiB. The game regenerates defaults on first
+  Java heap size is editable in MiB. A separate Spawn locations editor supports
+  literal spawn region and spawn point tables without accepting executable Lua. The game regenerates defaults on first
   start; malformed or nonliteral custom Lua is preserved, not executed or edited.
 - **Worlds:** select a profile, create a fresh world using active settings, rename,
   reset, archive and recover. Import a ZIP with one matching profile under
