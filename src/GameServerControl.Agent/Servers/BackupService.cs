@@ -150,7 +150,12 @@ public sealed class BackupService
             ArchiveCreateResult created;
             try
             {
-                created = await CreateBareMetalArchiveAsync(def, label, BackupKind.Archive, requireComplete: false, ct);
+                if (ZomboidLayout.Supports(def))
+                {
+                    var (stoppedOk, pid) = await _local.ObserveProcessAsync(def, ct);
+                    if (!stoppedOk || pid is not null) return new ActionResult(false, "Stop Project Zomboid before backing up its databases.", corr);
+                }
+                created = await CreateBareMetalArchiveAsync(def, label, BackupKind.Archive, requireComplete: ZomboidLayout.Supports(def), ct);
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or DirectoryNotFoundException)
             {
@@ -363,6 +368,14 @@ public sealed class BackupService
                     "Game process state changed or could not be verified. Restore was aborted before swapping saves.");
 
             BackupRestoreSwapTransactions.Commit(swaps, ct);
+            if (ZomboidLayout.Supports(def))
+            {
+                var worlds = GameServerControl.Agent.Config.ZomboidManagement.Worlds(def);
+                var selected = worlds.FirstOrDefault(w => w.Active) ?? worlds.FirstOrDefault();
+                if (selected is not null)
+                    _store.SetZomboidRuntime(def.Id, ZomboidLayout.SetArg(def.StartArgs,"-servername",selected.Name),
+                        GameServerControl.Agent.Config.ZomboidManagement.Ports(GameServerControl.Agent.Config.ZomboidConfig.ReadIni(def,selected.Name)));
+            }
 
             // All swap steps must succeed before any original data is deleted.
         }
@@ -465,7 +478,7 @@ public sealed class BackupService
                         foreach (var target in targets)
                         {
                             if (!Directory.Exists(target.Path)) continue;
-                            foreach (var file in Directory.EnumerateFiles(target.Path, "*", SearchOption.AllDirectories))
+                            foreach (var file in ZomboidLayout.Supports(def) ? ZomboidFiles(def, target.Path) : Directory.EnumerateFiles(target.Path, "*", SearchOption.AllDirectories))
                             {
                                 cancellation.ThrowIfCancellationRequested();
                                 var rel = Path.GetRelativePath(target.Path, file);
@@ -669,8 +682,26 @@ public sealed class BackupService
         }
     }
 
+    private static IEnumerable<string> ZomboidFiles(ServerDef def, string path)
+    {
+        ZomboidLayout.CheckPath(def.GuestWorkingDir, path);
+        foreach (var file in Directory.EnumerateFiles(path))
+        {
+            ZomboidLayout.CheckPath(def.GuestWorkingDir, file);
+            yield return file;
+        }
+        foreach (var dir in Directory.EnumerateDirectories(path))
+            foreach (var file in ZomboidFiles(def, dir)) yield return file;
+    }
+
     private List<SaveTarget> GetSaveTargets(ServerDef def, bool requireAnyExisting)
     {
+        if (ZomboidLayout.Supports(def))
+        {
+            var data = ZomboidLayout.Data(def);
+            if (requireAnyExisting && !Directory.Exists(data)) throw new DirectoryNotFoundException("Start Project Zomboid once to generate its cache.");
+            return [new SaveTarget(data, new DirectoryInfo(data).Name)];
+        }
         if (def.SaveDirs is null || def.SaveDirs.Length == 0)
             throw new InvalidOperationException("No SaveDirs configured for this server.");
 

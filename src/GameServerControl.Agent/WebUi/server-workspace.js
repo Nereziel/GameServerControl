@@ -144,6 +144,7 @@ function serverWorkspaceTabs(def) {
   if (caps.config) tabs.push(['config', 'Configuration']);
   if (caps.players) tabs.push(['players', 'Players']);
   if (caps.mods) tabs.push(['mods', 'Mods']);
+  if (def.steamAppId === '380870') { tabs.push(['worlds', 'Worlds']); if (!isReadOnly()) tabs.push(['spawn', 'Spawn locations']); }
   tabs.push(['backups', 'Backups'], ['network', 'Network']);
   if (def.steamAppId) tabs.push(['updates', 'Updates']);
   tabs.push(['schedule', 'Schedule'], ['settings', 'Settings']);
@@ -161,7 +162,7 @@ function serverWorkspaceSections(def) {
     ['overview', 'Overview', ['overview']],
     ['console', 'Console & players', ['console', 'players', 'admin']],
     ['configuration', 'Configuration', ['config', 'access', 'network', 'settings']],
-    ['content', 'Files & mods', ['files', 'mods']],
+    ['content', 'Files & mods', ['files', 'worlds', 'spawn', 'mods']],
     ['maintenance', 'Maintenance', ['updates', 'backups', 'schedule']],
     ['diagnostics', 'Diagnostics', ['diagnostics']]
   ];
@@ -484,7 +485,9 @@ async function renderServerWorkspaceTab(def, tab) {
     else if (tab === 'config') await renderServerConfig(def, body);
     else if (tab === 'access') renderServerAccess(def, body);
     else if (tab === 'players') await renderServerPlayers(def, body);
-    else if (tab === 'mods') renderServerMods(def, body);
+    else if (tab === 'worlds') await renderZomboidWorlds(def, body);
+    else if (tab === 'spawn') await renderZomboidSpawn(def, body);
+    else if (tab === 'mods') { if (def.steamAppId === '380870') await renderZomboidWorkshop(def, body); else renderServerMods(def, body); }
     else if (tab === 'backups') await renderServerBackups(def, body);
     else if (tab === 'network') renderServerNetwork(def, body);
     else if (tab === 'updates') renderServerUpdates(def, body);
@@ -641,8 +644,11 @@ async function renderServerConfig(def, body) {
     for (const field of section.fields || []) fields += configField(field, configValue(values, field));
     fields += '</div></div>';
   }
-  const canApply = serverWorkspaceStatus(def.id).processState === 'Running' && !GSCUX.actions[def.id];
-  body.innerHTML = `<div class="sw-toolbar"><div><b data-gsc-i18n="Game configuration">Game configuration</b><div class="muted tiny" data-gsc-i18n="Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).">Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).</div></div><div class="spacer"></div><button class="btn" ${canApply ? '' : 'disabled'} title="Restart the running server using the saved game configuration" ${uiAction('action',[def.id,'apply'])} data-gsc-i18n="Restart to apply">Restart to apply</button><button class="btn primary" ${uiAction('serverWorkspaceSaveConfig',[def.id])} data-gsc-i18n="Save configuration">Save configuration</button></div>${fields}`;
+  const zomboid = def.steamAppId === '380870';
+  const canApply = !zomboid && serverWorkspaceStatus(def.id).processState === 'Running' && !GSCUX.actions[def.id];
+  const canSave = !isReadOnly() && (!zomboid || serverWorkspaceStatus(def.id).processState === 'NotRunning');
+  body.innerHTML = `<div class="sw-toolbar"><div><b data-gsc-i18n="Game configuration">Game configuration</b><div class="muted tiny" data-gsc-i18n="Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).">Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).</div>${zomboid ? '<div class="tiny muted">Start once to generate the profile. Stop the server before editing; a complete safety backup will be created.</div>' : ''}</div><div class="spacer"></div><button class="btn" ${canApply ? '' : 'disabled'} title="Restart the running server using the saved game configuration" ${uiAction('action',[def.id,'apply'])} data-gsc-i18n="Restart to apply">Restart to apply</button><button class="btn primary" ${canSave?'':'disabled'} ${uiAction('serverWorkspaceSaveConfig',[def.id])} data-gsc-i18n="Save configuration">Save configuration</button></div>${zomboid ? '<div class="field"><label>Filter settings</label><input id="pzConfigFilter" placeholder="Search settings…"></div>' : ''}${fields}`;
+  $('#pzConfigFilter')?.addEventListener('input', e => { const q=e.target.value.toLowerCase(); body.querySelectorAll('[data-cfg]').forEach(el=>{const field=el.closest('.field');if(field)field.hidden=!(el.dataset.cfg+' '+field.textContent).toLowerCase().includes(q);}); });
 }
 
 async function serverWorkspaceSaveConfig(id) {
@@ -658,7 +664,7 @@ window.serverWorkspaceSaveConfig = serverWorkspaceSaveConfig;
 
 async function renderServerPlayers(def, body) {
   const list = await api(`/api/servers/${encodeURIComponent(def.id)}/rcon/players`);
-  body.innerHTML = `<div class="sw-toolbar"><div class="muted tiny" data-gsc-i18n="Players returned by the game RCON handler.">Players returned by the game RCON handler.</div><div class="spacer"></div><button class="btn" ${uiAction('serverWorkspaceRefreshTab',['players'])} data-gsc-i18n="Refresh">Refresh</button></div>${list?.length ? list.map(player => `<div class="sw-row"><div class="grow"><div class="sw-row-title">${esc(player.name)}</div><div class="sw-row-meta">${esc(player.steamId)} · ${esc(player.address || player.playerUid || '')}</div></div><button class="btn" ${uiAction('serverWorkspacePlayerAction',[def.id,'KickPlayer',player.steamId])} data-gsc-i18n="Kick">Kick</button><button class="btn danger" ${uiAction('serverWorkspacePlayerAction',[def.id,'BanPlayer',player.steamId])} data-gsc-i18n="Ban">Ban</button></div>`).join('') : '<div class="sw-empty" data-gsc-i18n="No players returned by RCON.">No players returned by RCON.</div>'}`;
+  body.innerHTML = `<div class="sw-toolbar"><div class="muted tiny" data-gsc-i18n="Players returned by the game RCON handler.">Players returned by the game RCON handler.</div><div class="spacer"></div><button class="btn" ${uiAction('serverWorkspaceRefreshTab',['players'])} data-gsc-i18n="Refresh">Refresh</button></div>${list?.length ? list.map(player => `<div class="sw-row"><div class="grow"><div class="sw-row-title">${esc(player.name)}</div><div class="sw-row-meta">${esc(player.steamId)} · ${esc(player.address || player.playerUid || '')}</div></div><button class="btn" ${uiAction('serverWorkspacePlayerAction',[def.id,'KickPlayer',(def.steamAppId === '380870' ? player.name : player.steamId)])} data-gsc-i18n="Kick">Kick</button><button class="btn danger" ${uiAction('serverWorkspacePlayerAction',[def.id,'BanPlayer',(def.steamAppId === '380870' ? player.name : player.steamId)])} data-gsc-i18n="Ban">Ban</button></div>`).join('') : '<div class="sw-empty" data-gsc-i18n="No players returned by RCON.">No players returned by RCON.</div>'}`;
 }
 
 async function serverWorkspacePlayerAction(id, command, payload) {
@@ -674,6 +680,11 @@ window.serverWorkspacePlayerAction = serverWorkspacePlayerAction;
 // RCON credentials are configured in the server definition, separate from
 // game-specific admin passwords. Blank input preserves the existing secret.
 function renderServerAccess(def, body) {
+  if (def.steamAppId === '380870') {
+    body.innerHTML = `<div class="sw-section"><h3>Project Zomboid RCON</h3><p class="tiny muted">Set RCONPort and RCONPassword in Game settings; the Agent connects only to localhost. Restart after saving.</p><button class="btn" ${uiAction('serverWorkspaceSetTab',['config'])}>Game settings</button></div><div class="sw-section"><h3>RCON commands</h3><div class="field"><label>Command (without /)</label><input id="pzRconCommand" autocomplete="off" placeholder="players" ${isReadOnly()?'disabled':''}></div><button class="btn primary" ${isReadOnly()?'disabled':''} ${uiAction('zomboidRcon',[def.id])}>Send</button><pre id="pzRconResult"></pre><p class="tiny muted">Examples: save, servermsg "Hello", addusertowhitelist "username", setaccesslevel "username" "admin", unbanuser "username".</p></div>`;
+    return;
+  }
+
   const supportsRcon = !!profileFor(def)?.caps?.rcon || !!def.rconPort;
   if (!supportsRcon) {
     body.innerHTML = '<div class="sw-empty" data-gsc-i18n="This game does not expose a supported RCON connection.">This game does not expose a supported RCON connection.</div>';
@@ -710,6 +721,65 @@ async function serverWorkspaceSaveAccess(id) {
   } catch (e) { toast('RCON connection failed: ' + e.message, 'err'); }
 }
 window.serverWorkspaceSaveAccess = serverWorkspaceSaveAccess;
+
+
+async function zomboidRcon(id) {
+  const payload = $('#pzRconCommand')?.value || '';
+  if (!payload.trim()) return;
+  try {
+    const result = await api(`/api/servers/${encodeURIComponent(id)}/rcon/command`, {method:'POST', body:JSON.stringify({command:'Raw',payload})});
+    if ($('#pzRconResult')) $('#pzRconResult').textContent = result.success ? result.output : result.error;
+    if ($('#pzRconCommand')) $('#pzRconCommand').value = '';
+  } catch(e) { toast(e.message,'err'); }
+}
+window.zomboidRcon = zomboidRcon;
+async function renderZomboidWorlds(def, body) {
+  const [worlds,archived] = await Promise.all([api(`/api/servers/${encodeURIComponent(def.id)}/zomboid/worlds`), api(`/api/servers/${encodeURIComponent(def.id)}/zomboid/archived-worlds`)]);
+  if (SERVER_WORKSPACE.serverId !== def.id || SERVER_WORKSPACE.tab !== 'worlds') return;
+  const disabled = isReadOnly() || serverWorkspaceStatus(def.id).processState !== 'NotRunning' ? 'disabled' : '';
+  const rows = worlds.map(w => `<div class="sw-row"><div class="grow"><b>${esc(w.name)}</b> ${w.active ? '<span class="badge">Active</span>' : ''}<div class="tiny muted">${w.hasSave?'Existing save':'New world on first start'}</div></div><button class="btn" ${w.active?'disabled':disabled} ${uiAction('zomboidWorldAction',[def.id,'select',w.name])}>Select</button><button class="btn" ${disabled} ${uiAction('zomboidWorldRename',[def.id,w.name])}>Rename</button><button class="btn danger" ${disabled} ${uiAction('zomboidWorldAction',[def.id,'reset',w.name])}>Reset</button><button class="btn" ${w.active?'disabled':disabled} ${uiAction('zomboidWorldAction',[def.id,'archive',w.name])}>Archive</button></div>`).join('');
+  body.innerHTML = `<div class="sw-toolbar"><div><b>Project Zomboid worlds</b><div class="tiny muted">Stop before changing worlds. Backups preserve all profiles and player databases.</div></div><button class="btn" ${uiAction('serverWorkspaceSetTab',['backups'])}>Backups</button></div>${rows || '<p>Start the server once to create the first profile.</p>'}<div class="sw-section"><h3>Archived worlds</h3>${archived.map(w=>`<div class="sw-row"><div class="grow">${esc(w.name)}</div><button class="btn" ${disabled} ${uiAction('zomboidWorldAction',[def.id,'restore',w.key])}>Restore</button></div>`).join('') || '<p>No archived worlds.</p>'}</div><div class="sw-section"><h3>Create world</h3><div class="field"><label>Profile name</label><input id="pzWorldName" maxlength="64" ${disabled} placeholder="NewWorld"></div><button class="btn primary" ${worlds.length?disabled:'disabled'} ${uiAction('zomboidWorldAction',[def.id,'create',''])}>Create from active settings</button></div><div class="sw-section"><h3>Import world</h3><input id="pzWorldZip" type="file" accept=".zip" ${disabled}><button class="btn" ${disabled} ${uiAction('zomboidImport',[def.id])}>Import ZIP</button><p class="tiny muted">ZIP the Server, Saves/Multiplayer and optional db folders for one named profile (up to 100 MiB). No overwrite.</p></div>`;
+}
+async function zomboidWorldAction(id,action,name,newName) {
+  name = name || $('#pzWorldName')?.value.trim();
+  if (!name) return toast('Enter a profile name.','err');
+  if (['reset','archive'].includes(action) && !confirm('Move this world out of active storage? A full safety backup will be created.')) return;
+  try { await api(`/api/servers/${encodeURIComponent(id)}/zomboid/worlds/${action}`,{method:'POST',body:JSON.stringify({name,newName})}); toast('World updated.','ok'); await loadServers(); serverWorkspaceRefreshTab('worlds'); }
+  catch(e) { toast(e.message,'err'); }
+}
+function zomboidWorldRename(id,name) {
+  const newName=prompt('New world profile name',name);
+  if(newName && newName!==name) return zomboidWorldAction(id,'rename',name,newName);
+}
+async function zomboidImport(id) {
+  const file=$('#pzWorldZip')?.files?.[0];
+  if(!file || file.size>100*1024*1024) return toast('Choose a ZIP up to 100 MiB.','err');
+  const body=new FormData(); body.append('file',file);
+  try { await api(`/api/servers/${encodeURIComponent(id)}/zomboid/import`,{method:'POST',body});toast('World imported.','ok');serverWorkspaceRefreshTab('worlds'); } catch(e){toast(e.message,'err');}
+}
+window.zomboidWorldAction=zomboidWorldAction;window.zomboidWorldRename=zomboidWorldRename;window.zomboidImport=zomboidImport;
+async function renderZomboidSpawn(def,body) {
+  const files=await api(`/api/servers/${encodeURIComponent(def.id)}/zomboid/spawn`);
+  if (SERVER_WORKSPACE.serverId !== def.id || SERVER_WORKSPACE.tab !== 'spawn') return;
+  const disabled=isReadOnly()||serverWorkspaceStatus(def.id).processState!=='NotRunning'?'disabled':'';
+  body.innerHTML=`<div class="sw-section"><h3>Spawn locations for active world</h3><p class="tiny muted">Edit the game's literal SpawnRegions and SpawnPoints return tables. Custom executable Lua is not accepted. Stop before saving.</p><div class="field"><label>Spawn regions</label><textarea id="pzSpawnRegions" class="mono" style="min-height:180px" ${disabled}>${esc(files.regions)}</textarea></div><div class="field"><label>Spawn points</label><textarea id="pzSpawnPoints" class="mono" style="min-height:180px" ${disabled}>${esc(files.points)}</textarea></div><button class="btn primary" ${disabled} ${uiAction('zomboidSaveSpawn',[def.id])}>Save spawn locations</button></div>`;
+}
+async function zomboidSaveSpawn(id) {
+  try { await api(`/api/servers/${encodeURIComponent(id)}/zomboid/spawn`,{method:'PUT',body:JSON.stringify({regions:$('#pzSpawnRegions')?.value||'',points:$('#pzSpawnPoints')?.value||''})}); toast('Spawn settings saved.','ok');serverWorkspaceRefreshTab('spawn'); }
+  catch(e){toast(e.message,'err');}
+}
+window.zomboidSaveSpawn=zomboidSaveSpawn;
+async function renderZomboidWorkshop(def, body) {
+  const data = await api(`/api/servers/${encodeURIComponent(def.id)}/zomboid/workshop`);
+  if (SERVER_WORKSPACE.serverId !== def.id || SERVER_WORKSPACE.tab !== 'mods') return;
+  const disabled = isReadOnly() || serverWorkspaceStatus(def.id).processState !== 'NotRunning'?'disabled':'';
+  body.innerHTML = `<div class="sw-section"><h3>Steam Workshop &amp; maps</h3><p class="tiny muted">Configure Workshop item IDs and the exact in-game Mod IDs separately. One Workshop item can contain multiple mods. Project Zomboid downloads/updates these items when starting. Removing an ID disables it; cached files are not deleted.</p><div class="field"><label>Workshop item IDs (one per line)</label><textarea id="pzWorkshop" ${disabled}>${esc(data.workshopItems.join('\n'))}</textarea></div><div class="field"><label>Mod IDs (one per line, in load order)</label><textarea id="pzMods" ${disabled}>${esc(data.mods.join('\n'))}</textarea></div><div class="field"><label>Maps (semicolon-separated, in load order)</label><input id="pzMaps" value="${esc(data.map)}" ${disabled}></div><button class="btn primary" ${disabled} ${uiAction('zomboidSaveWorkshop',[def.id])}>Save Workshop configuration</button></div>`;
+}
+async function zomboidSaveWorkshop(id) {
+  const lines=sel=>($(sel)?.value||'').split(/[;\n]/).map(s=>s.trim()).filter(Boolean);
+  try { await api(`/api/servers/${encodeURIComponent(id)}/zomboid/workshop`,{method:'PUT',body:JSON.stringify({workshopItems:lines('#pzWorkshop'),mods:lines('#pzMods'),map:$('#pzMaps')?.value||''})}); toast('Workshop configuration saved; restart to download.','ok');serverWorkspaceRefreshTab('mods'); } catch(e){toast(e.message,'err');}
+}
+window.zomboidSaveWorkshop=zomboidSaveWorkshop;
 
 function renderServerMods(def, body) {
   body.innerHTML = `<div class="sw-section"><h3 data-gsc-i18n="Mods">Mods</h3><div class="muted tiny" style="margin-bottom:14px" data-gsc-i18n="The existing game-specific mod manager opens from here. Unsupported games do not get this tab.">The existing game-specific mod manager opens from here. Unsupported games do not get this tab.</div><button class="btn primary" ${uiAction('openMods',[def.id])} data-gsc-i18n="Open mod manager">Open mod manager</button></div>`;

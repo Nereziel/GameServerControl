@@ -43,6 +43,38 @@ The built-in web dashboard is served by the Agent itself. For remote/public acce
 - Release artifacts bundle .NET 10 LTS (Agent, Runner, Relay and Tray); no preinstalled .NET runtime or PowerShell 7 is required. The Agent embeds PowerShell 7.6 LTS. Windows installation continues to use Windows PowerShell 5.1.
 - Hosts must meet the [.NET 10 supported OS and native dependency requirements](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md); release binaries target x64. Older unsupported operating systems are not guaranteed to work.
 
+## Project Zomboid dedicated server (Windows)
+
+Choose **Project Zomboid** in Add server → Install (Steam app 380870).
+The Windows Runner uses the bundled Java executable and reads the installed
+vendor launch arguments from StartServer64.bat without executing a shell.
+Start once and complete initial administrator setup in the interactive console,
+then stop cleanly before configuration and world operations.
+
+- **Game settings:** dynamic editor for generated profile INI and literal
+  SandboxVars.lua fields, including new keys shipped by the installed version.
+  Java heap size is editable in MiB. A separate Spawn locations editor supports
+  literal spawn region and spawn point tables without accepting executable Lua. The game regenerates defaults on first
+  start; malformed or nonliteral custom Lua is preserved, not executed or edited.
+- **Worlds:** select a profile, create a fresh world using active settings, rename,
+  reset, archive and recover. Import a ZIP with one matching profile under
+  Server/, Saves/Multiplayer/ and optionally db/; no overwrite, 100 MiB compressed
+  and 4 GiB expanded limit. For larger saves use a stopped server and local copy.
+- **Mods:** enter Steam Workshop IDs, in-game Mod IDs and map order separately.
+  The game downloads/updates Workshop items at startup; removing an ID disables
+  it without deleting cached files. The Workshop tab is an ID editor, not a
+  marketplace browser.
+- **RCON:** configure the generated RCONPort and RCONPassword; the Agent uses
+  localhost only. Standard player actions use usernames; arbitrary admin
+  commands (including whitelist and access levels) are available through RCON.
+- **Backups:** the isolated cache directory includes all profile settings, world
+  saves, player/whitelist databases and archived worlds. Stop the server for
+  consistent snapshots, including scheduled backup jobs. Config/world/mod changes
+  take a complete safety copy first. Backups contain secrets; restrict access.
+
+The native Windows server must still be verified against the actual installed
+Steam depot. Linux hosting is not part of this managed integration.
+
 ## Windrose dedicated server
 
 On Windows, choose **Windrose** in Add server → Install. The Agent installs

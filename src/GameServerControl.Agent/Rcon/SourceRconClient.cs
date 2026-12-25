@@ -21,9 +21,12 @@ public sealed class SourceRconClient
     private const int TYPE_RESPONSE_VALUE = 0;
     private const int AUTH_FAIL_ID = -1;
 
-    public async Task<string> ExecuteAsync(string host, int port, string password, string command, TimeSpan? timeout = null, CancellationToken ct = default)
+    public async Task<string> ExecuteAsync(string host, int port, string password, string command, TimeSpan? timeout = null, CancellationToken ct = default, bool singleResponse = false)
     {
         var to = timeout ?? TimeSpan.FromSeconds(8);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(to);
+        ct = deadline.Token;
         using var tcp = new TcpClient();
         var connectTask = tcp.ConnectAsync(host, port);
         var done = await Task.WhenAny(connectTask, Task.Delay(to, ct));
@@ -50,6 +53,14 @@ public sealed class SourceRconClient
 
         // Exec
         await WritePacketAsync(stream, requestId: 2, type: TYPE_EXECCOMMAND, body: command, ct);
+        if (singleResponse)
+        {
+            while (true)
+            {
+                var (id, type, body) = await ReadPacketAsync(stream, ct);
+                if (id == 2 && type == TYPE_RESPONSE_VALUE) return body;
+            }
+        }
         // Send a junk pseudo-command to know when we're done: many servers respond out-of-order,
         // and SRCDS-style servers reply to a bogus packet with an empty value, marking the end.
         await WritePacketAsync(stream, requestId: 3, type: TYPE_RESPONSE_VALUE, body: "", ct);
