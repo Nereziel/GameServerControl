@@ -123,6 +123,8 @@ public sealed class ServerInstaller
     public string StartJob(InstallServerRequest request)
     {
         PruneCompletedJobs(force: true);
+        if (request.SteamAppId == "4129620" && !OperatingSystem.IsWindows())
+            throw new ArgumentException("Windrose SteamCMD installation requires Windows. Use the official Docker image on Linux.");
         var req = NormalizeForHost(request);
         ValidateSteamRequest(req);
         var reservation = _store.ReserveInstallation(req.ServerDef, req.InstallPath);
@@ -387,7 +389,9 @@ public sealed class ServerInstaller
 
             var postInstall = req.SteamAppId == "4019830"
                 ? " Open Configuration and set Owner Player ID, server/world name and admin password before first start."
-                : "";
+                : req.SteamAppId == "4129620"
+                    ? " Start once, then stop to generate the configuration and world. Use the invite code to connect."
+                    : "";
             await PublishAsync(jobId, "done",
                 $"Done. Server '{req.ServerDef.Name}' is installed and registered.{postInstall}",
                 100, true, true);

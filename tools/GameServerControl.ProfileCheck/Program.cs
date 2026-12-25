@@ -81,6 +81,18 @@ foreach (var profile in GameProfiles.All)
     }
 }
 
+var windrose = RequireProfile("windrose");
+Check(windrose.SteamAppId == "4129620", "Windrose dedicated-server App ID must remain 4129620.");
+Check(windrose.Installable && windrose.WindowsOnlyInstallation && windrose.HostInstallable == OperatingSystem.IsWindows(),
+    "Windrose SteamCMD installation must only be available on Windows.");
+Check(windrose.ExecutableRelative == @"R5\Binaries\Win64\WindroseServer-Win64-Shipping.exe",
+    "Windrose must track the actual game process, not the bootstrap launcher.");
+Check(windrose.SaveDirs.SequenceEqual(new[] { @"{root}\R5\Saved" }), "Windrose save directory is wrong.");
+Check(windrose.LogPath == @"{root}\R5\Saved\Logs\R5.log" && windrose.Capabilities.LiveLog,
+    "Windrose live log path is wrong.");
+Check(windrose.Capabilities.ManagedConfig && !windrose.Capabilities.Rcon &&
+    windrose.Capabilities.ConsoleMode == GameConsoleMode.LogOnly, "Windrose capabilities must reflect the supported features.");
+
 var enshrouded = RequireProfile("enshrouded");
 Check(enshrouded.SteamAppId == "2278520", "Enshrouded dedicated-server Steam App ID must remain 2278520.");
 Check(!enshrouded.Installable, "Enshrouded must remain manual/discovery-only while the official dedicated server is Windows-only.");

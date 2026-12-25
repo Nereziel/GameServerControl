@@ -207,7 +207,7 @@ public sealed class ServerOrchestrator
 
     private async Task<Dictionary<string, string>?> BuildMetadataAsync(ServerDef def, CancellationToken ct)
     {
-        if (def.GameType != GameType.Windrose) return null;
+        if (def.GameType != GameType.Windrose && def.SteamAppId != "4129620") return null;
         var candidates = new[]
         {
             Path.Combine(def.GuestWorkingDir, "R5", "ServerDescription.json"),

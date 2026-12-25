@@ -748,12 +748,19 @@ api.MapPost("/servers/{id}/rcon/command", async (string id, RconCommandRequest r
     return Results.Ok(result);
 });
 
-api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, CancellationToken ct) =>
+api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, LocalProcessService local, CancellationToken ct) =>
 {
     var def = reg.Get(id);
     if (def is null) return Results.NotFound();
     var handler = factory.For(def);
     if (handler is null) return Results.BadRequest(new { error = "No config handler for this game." });
+    if (handler is WindroseConfig && def.HostingMode == HostingMode.BareMetal)
+    {
+        var (ok, pid) = await local.ObserveProcessAsync(def, ct);
+        if (!ok || pid is not null)
+            return Results.Conflict(new { error = "Stop Windrose and verify it is stopped before editing configuration." });
+    }
+
     try
     {
         var ok = await handler.WriteAsync(def, values ?? new Dictionary<string, string>(), ct);

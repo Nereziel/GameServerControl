@@ -38,8 +38,11 @@ public sealed record GameProfile(
     string? LinuxExecutableRelative = null,
     string[]? LinuxDefaultStartArgs = null,
     string[]? LinuxSaveDirs = null,
-    string? LinuxLogPath = null)
+    string? LinuxLogPath = null,
+    bool WindowsOnlyInstallation = false)
 {
+    public bool HostInstallable => Installable && (!WindowsOnlyInstallation || OperatingSystem.IsWindows());
+
     public string DefaultWindowsInstallPath => string.IsNullOrWhiteSpace(InstallDirectoryName)
         ? ""
         : $@"C:\GameServers\{InstallDirectoryName}";
@@ -100,10 +103,11 @@ public static class GameProfiles
         new("custom", "Custom / blank", "🖥", GameType.Custom, null, "", "", Array.Empty<string>(), Array.Empty<string>(), null, Basic,
             Notes: "Advanced/manual server definition."),
 
-        new("windrose", "Windrose", "🌹", GameType.Windrose, "4129620", "WindroseServer", "WindroseServer.exe",
-            Array.Empty<string>(), new[]{ @"{root}\Saves" }, null,
-            new GameCapabilities(ManagedConfig: true),
-            Notes: "Discovery/manual registration is supported; automatic SteamCMD installation is not enabled in the curated installer."),
+        new("windrose", "Windrose", "🌹", GameType.Windrose, "4129620", "WindroseServer", @"R5\Binaries\Win64\WindroseServer-Win64-Shipping.exe",
+            new[]{ "-log" }, new[]{ @"{root}\R5\Saved" }, @"{root}\R5\Saved\Logs\R5.log",
+            new GameCapabilities(ManagedConfig: true, LiveLog: true, HyperV: false, ConsoleMode: GameConsoleMode.LogOnly),
+            Notes: "Windows SteamCMD install. Start once and stop before editing configuration. Invite-code connections are the default; direct IP requires matching TCP and UDP port reservations (normally 7777). World-rule changes require the vendor world updater before restart. Linux hosting uses the vendor Docker image, not this installer.",
+            Installable: true, EstimatedSize: "~35 GB disk recommended", WindowsOnlyInstallation: true),
 
         new("enshrouded", "Enshrouded", "🔥", GameType.SteamGeneric, "2278520", "EnshroudedServer", "enshrouded_server.exe",
             Array.Empty<string>(), new[]{ @"{root}\savegame" }, null, Basic,

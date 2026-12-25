@@ -286,7 +286,7 @@ function profileToGame(p){
     dir:p.installDirectoryName||p.key,defaultInstallPath:p.defaultInstallPath||p.defaultWindowsInstallPath||'',
     exe:p.hostExecutableRelative||p.executableRelative||'',args:p.hostDefaultStartArgs||p.defaultStartArgs||[],
     saveRel:p.hostSaveDirs||p.saveDirs||[],logRel:p.hostLogPath??p.logPath??null,gameType:p.gameType||'SteamGeneric',
-    rconPort:p.defaultRconPort??null,note:p.notes||'',installable:!!p.installable,ports:p.defaultPorts||[],
+    rconPort:p.defaultRconPort??null,note:p.notes||'',installable:!!(p.hostInstallable ?? p.installable),ports:p.defaultPorts||[],
     caps:{config:!!c.managedConfig,mods:!!c.mods,rcon:!!c.rcon,players:!!c.playerManagement,log:!!c.liveLog,
       console:consoleMode==='rcon'?'rcon':consoleMode==='logonly'?'log':consoleMode==='stdin'?'stdin':null,hyperV:c.hyperV!==false,scheduledTask:c.scheduledTask!==false}
   };
