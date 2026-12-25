@@ -125,6 +125,8 @@ public sealed class ServerInstaller
         PruneCompletedJobs(force: true);
         if (request.SteamAppId == "4129620" && !OperatingSystem.IsWindows())
             throw new ArgumentException("Windrose SteamCMD installation requires Windows. Use the official Docker image on Linux.");
+        if (request.SteamAppId == ZomboidLayout.AppId && !OperatingSystem.IsWindows())
+            throw new ArgumentException("Managed Project Zomboid installation requires Windows.");
         var req = NormalizeForHost(request);
         ValidateSteamRequest(req);
         var reservation = _store.ReserveInstallation(req.ServerDef, req.InstallPath);

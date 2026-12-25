@@ -1,4 +1,5 @@
 async function openConfig(id) {
+  if (SERVERS.find(x=>x.id===id)?.steamAppId==='380870') return openServerPage(id,'config');
   try {
     const d = SERVERS.find(x => x.id === id);
     const r = await api(`/api/servers/${encodeURIComponent(id)}/config`);

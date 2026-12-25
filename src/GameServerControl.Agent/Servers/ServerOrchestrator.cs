@@ -352,6 +352,18 @@ public sealed class ServerOrchestrator
             return new ActionResult(true, $"Already running (pid={pidAlready})", corr);
         }
 
+        if (ZomboidLayout.Supports(def))
+        {
+            if (!OperatingSystem.IsWindows()) return StartFailure(def.Id,corr,"Managed Project Zomboid launch requires Windows.");
+            if (!alreadyOk) return StartFailure(def.Id,corr,"Could not verify that Project Zomboid is stopped.");
+            try
+            {
+                var ports = ZomboidManagement.Ports(ZomboidConfig.ReadIni(def));
+                if (!(def.NetworkPorts ?? []).SequenceEqual(ports)) def = _store.SetZomboidRuntime(def.Id,def.StartArgs,ports);
+            }
+            catch(Exception ex) when(ex is ArgumentException or IOException or InvalidOperationException)
+            { return StartFailure(def.Id,corr,ex.Message); }
+        }
         await LogAsync(def.Id, "orch", "Launching " + def.GuestExePath);
         var (started, pid, err) = await _local.StartProcessAsync(def, ct);
         if (!started) return StartFailure(def.Id, corr, ExplainLaunchError(err));

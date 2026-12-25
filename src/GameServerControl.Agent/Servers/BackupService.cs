@@ -158,7 +158,12 @@ public sealed class BackupService
                     var (ok, pid) = await _local.ObserveProcessAsync(def, ct);
                     if (!ok || pid is not null) return new ActionResult(false, "Stop Windrose before creating a consistent database backup.", corr);
                 }
-                created = await CreateBareMetalArchiveAsync(def, label, BackupKind.Archive, requireComplete: WindroseLayout.Supports(def), ct);
+                if (ZomboidLayout.Supports(def))
+                {
+                    var (stoppedOk, pid) = await _local.ObserveProcessAsync(def, ct);
+                    if (!stoppedOk || pid is not null) return new ActionResult(false, "Stop Project Zomboid before backing up its databases.", corr);
+                }
+                created = await CreateBareMetalArchiveAsync(def, label, BackupKind.Archive, requireComplete: WindroseLayout.Supports(def) || ZomboidLayout.Supports(def), ct);
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or DirectoryNotFoundException)
             {
@@ -379,6 +384,14 @@ public sealed class BackupService
             BackupRestoreSwapTransactions.Commit(swaps, ct);
             if (WindroseLayout.Supports(def) && File.Exists(WindroseLayout.ServerDescription(def.GuestWorkingDir)))
                 _store.SetWindrosePorts(def.Id, GameServerControl.Agent.Config.WindroseConfig.NetworkPorts(GameServerControl.Agent.Config.WindroseConfig.ReadServerSection(def)));
+            if (ZomboidLayout.Supports(def))
+            {
+                var worlds = GameServerControl.Agent.Config.ZomboidManagement.Worlds(def);
+                var selected = worlds.FirstOrDefault(w => w.Active) ?? worlds.FirstOrDefault();
+                if (selected is not null)
+                    _store.SetZomboidRuntime(def.Id, ZomboidLayout.SetArg(def.StartArgs,"-servername",selected.Name),
+                        GameServerControl.Agent.Config.ZomboidManagement.Ports(GameServerControl.Agent.Config.ZomboidConfig.ReadIni(def,selected.Name)));
+            }
 
             // All swap steps must succeed before any original data is deleted.
         }
@@ -485,6 +498,7 @@ public sealed class BackupService
                                 throw new IOException("Unsafe Windrose backup target.");
                             IEnumerable<string> files = target.IsFile ? new[] { target.Path } :
                                 WindroseLayout.Supports(def) ? EnumerateWindroseFiles(def.GuestWorkingDir, target.Path) :
+                                ZomboidLayout.Supports(def) ? ZomboidFiles(def, target.Path) :
                                 Directory.EnumerateFiles(target.Path, "*", SearchOption.AllDirectories);
                             foreach (var file in files)
                             {
@@ -711,6 +725,18 @@ public sealed class BackupService
         }
     }
 
+    private static IEnumerable<string> ZomboidFiles(ServerDef def, string path)
+    {
+        ZomboidLayout.CheckPath(def.GuestWorkingDir, path);
+        foreach (var file in Directory.EnumerateFiles(path))
+        {
+            ZomboidLayout.CheckPath(def.GuestWorkingDir, file);
+            yield return file;
+        }
+        foreach (var dir in Directory.EnumerateDirectories(path))
+            foreach (var file in ZomboidFiles(def, dir)) yield return file;
+    }
+
     private List<SaveTarget> GetSaveTargets(ServerDef def, bool requireAnyExisting)
     {
         if (WindroseLayout.Supports(def) && def.HostingMode == HostingMode.BareMetal)
@@ -723,6 +749,12 @@ public sealed class BackupService
             foreach (var t in windrose.Where(t => t.Exists))
                 if (!WindroseLayout.IsSafeExisting(def.GuestWorkingDir, t.Path)) throw new InvalidOperationException("Unsafe Windrose backup target.");
             return windrose;
+        }
+        if (ZomboidLayout.Supports(def))
+        {
+            var data = ZomboidLayout.Data(def);
+            if (requireAnyExisting && !Directory.Exists(data)) throw new DirectoryNotFoundException("Start Project Zomboid once to generate its cache.");
+            return [new SaveTarget(data, new DirectoryInfo(data).Name)];
         }
         if (def.SaveDirs is null || def.SaveDirs.Length == 0)
             throw new InvalidOperationException("No SaveDirs configured for this server.");
