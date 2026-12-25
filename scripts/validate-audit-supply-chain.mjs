@@ -33,7 +33,8 @@ const workflows = [
   '.github/workflows/release.yml',
   '.github/workflows/runtime-integration.yml',
   '.github/workflows/agent-soak.yml',
-  '.github/workflows/relay-profile.yml'
+  '.github/workflows/relay-profile.yml',
+  '.github/workflows/native-relay-profile.yml'
 ];
 
 for (const workflow of workflows) {

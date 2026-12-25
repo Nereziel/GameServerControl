@@ -1,0 +1,53 @@
+name: Native Relay resource profile
+
+on:
+  pull_request:
+    paths:
+      - 'src/GameServerControl.Relay.Native/**'
+      - '.github/workflows/native-relay-profile.yml'
+      - 'scripts/measure-relay.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-relay-profile-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Linux optimized .NET vs Rust Relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and test Rust preview
+        working-directory: src/GameServerControl.Relay.Native
+        run: |
+          rustc --version
+          cargo --version
+          # Bootstrap lockfile only on the first preview run; subsequent
+          # commits must use the generated lockfile.
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+            base64 -w120 Cargo.lock | sed 's/^/NATIVE_LOCK_B64 /'
+          fi
+          cargo test --locked
+          cargo build --release --locked
+      - name: Publish optimized .NET Relay baseline
+        run: dotnet publish src/GameServerControl.Relay -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/relay-dotnet"
+      - name: Compare RAM, CPU and API behavior
+        run: |
+          sudo unshare --net bash -c '
+            set -e
+            ip link set lo up
+            sysctl -qw net.ipv4.ip_forward=1
+            exec runuser -u "$SUDO_USER" -- python3 "$1" --baseline "$2" --candidate "$3"
+          ' _ "$PWD/scripts/measure-relay.py" "$RUNNER_TEMP/relay-dotnet/GameServerControl.Relay" "$PWD/src/GameServerControl.Relay.Native/target/release/gameservercontrol-relay-native" | tee -a "$GITHUB_STEP_SUMMARY"
