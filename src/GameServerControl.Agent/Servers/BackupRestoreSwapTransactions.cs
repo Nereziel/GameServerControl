@@ -7,6 +7,7 @@ public sealed class RestoreSwapStep
     public required string Target { get; init; }
     public required string Stage { get; init; }
     public required string Old { get; init; }
+    public bool IsFile { get; init; }
     public bool HadOriginal { get; init; }
     public bool OriginalMoved { get; set; }
     public bool StageMoved { get; set; }
@@ -30,12 +31,19 @@ public static class BackupRestoreSwapTransactions
                 ?? throw new InvalidOperationException("Save directory has no parent."));
             if (swap.HadOriginal)
             {
-                move(swap.Target, swap.Old);
+                Move(swap, swap.Target, swap.Old, move);
                 swap.OriginalMoved = true;
             }
-            move(swap.Stage, swap.Target);
+            Move(swap, swap.Stage, swap.Target, move);
             swap.StageMoved = true;
         }
+    }
+
+    private static bool Exists(RestoreSwapStep step, string path) => step.IsFile ? File.Exists(path) : Directory.Exists(path);
+    private static void Move(RestoreSwapStep step, string source, string destination, Action<string,string> moveDirectory)
+    {
+        if (step.IsFile) File.Move(source, destination);
+        else moveDirectory(source, destination);
     }
 
     public static bool Rollback(IReadOnlyList<RestoreSwapStep> swaps, ILogger? logger = null)
@@ -45,25 +53,25 @@ public static class BackupRestoreSwapTransactions
         {
             try
             {
-                if (swap.OriginalMoved && Directory.Exists(swap.Old))
+                if (swap.OriginalMoved && Exists(swap, swap.Old))
                 {
-                    if (swap.StageMoved && Directory.Exists(swap.Target))
+                    if (swap.StageMoved && Exists(swap, swap.Target))
                     {
                         // Retain newly restored files until the original is back.
-                        if (Directory.Exists(swap.Stage))
+                        if (Exists(swap, swap.Stage))
                             throw new IOException("Rollback staging directory already exists.");
-                        Directory.Move(swap.Target, swap.Stage);
+                        Move(swap, swap.Target, swap.Stage, Directory.Move);
                     }
-                    if (!Directory.Exists(swap.Target))
-                        Directory.Move(swap.Old, swap.Target);
+                    if (!Exists(swap, swap.Target))
+                        Move(swap, swap.Old, swap.Target, Directory.Move);
                 }
-                else if (swap.StageMoved && !swap.HadOriginal && Directory.Exists(swap.Target))
+                else if (swap.StageMoved && !swap.HadOriginal && Exists(swap, swap.Target))
                 {
-                    if (Directory.Exists(swap.Stage))
+                    if (Exists(swap, swap.Stage))
                         throw new IOException("Rollback staging directory already exists.");
-                    Directory.Move(swap.Target, swap.Stage);
+                    Move(swap, swap.Target, swap.Stage, Directory.Move);
                 }
-                if (swap.OriginalMoved && Directory.Exists(swap.Old))
+                if (swap.OriginalMoved && Exists(swap, swap.Old))
                     success = false;
             }
             catch (Exception ex)
@@ -84,7 +92,7 @@ public static class BackupRestoreSwapTransactions
         var retained = false;
         foreach (var swap in swaps.Where(s => s.OriginalMoved))
         {
-            try { if (Directory.Exists(swap.Old)) delete(swap.Old); }
+            try { if (Exists(swap, swap.Old)) { if (swap.IsFile) File.Delete(swap.Old); else delete(swap.Old); } }
             catch (Exception ex)
             {
                 retained = true;

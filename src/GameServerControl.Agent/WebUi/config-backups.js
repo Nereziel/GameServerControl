@@ -40,6 +40,7 @@ function configField(f, v) {
   const lab = esc(f.label);
   const desc = f.description ? `<div class="help">${esc(f.description)}</div>` : '';
 
+  if (f.readOnly) return `<div class="field"><label>${lab}</label><input type="text" value="${esc(v)}" readonly>${desc}</div>`;
   if (f.type === 'Toggle') {
     return `<div class="field"><label>${lab}</label><div class="checkrow"><input data-cfg="${key}" type="checkbox" ${String(v).toLowerCase() === 'true' ? 'checked' : ''}><span data-gsc-i18n="Enabled">Enabled</span></div>${desc}</div>`;
   }

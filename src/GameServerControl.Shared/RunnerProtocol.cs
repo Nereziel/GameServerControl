@@ -106,7 +106,8 @@ public enum RunnerCommand
     Stop,
     ConsoleState,
     SendConsoleInput,
-    KillExtras
+    KillExtras,
+    ApplyWindroseWorld
 }
 
 public sealed record RunnerRequest(
@@ -114,11 +115,20 @@ public sealed record RunnerRequest(
     bool Force = false,
     string? ConsoleInput = null,
     long? AfterSequence = null,
-    string? ConsoleGeneration = null)
+    string? ConsoleGeneration = null,
+    string? WorldDescriptionRelative = null)
 {
     public string? Validate()
     {
         if (!Enum.IsDefined(Command)) return "Unknown runner command.";
+        if (Command == RunnerCommand.ApplyWindroseWorld)
+        {
+            if (string.IsNullOrWhiteSpace(WorldDescriptionRelative) || WorldDescriptionRelative.Length > 512 ||
+                Path.IsPathRooted(WorldDescriptionRelative) || WorldDescriptionRelative.Contains(':') ||
+                WorldDescriptionRelative.Split('/', '\\').Any(x => x is "." or ".." or ""))
+                return "Invalid Windrose world description path.";
+        }
+        else if (WorldDescriptionRelative is not null) return "World path is only valid for ApplyWindroseWorld.";
         if (AfterSequence is < 0) return "Console sequence cursor must not be negative.";
         if (Command != RunnerCommand.ConsoleState && AfterSequence is not null)
             return "AfterSequence is only valid for ConsoleState.";

@@ -142,6 +142,7 @@ function serverWorkspaceTabs(def) {
   if (caps.console) tabs.push(['console', 'Console']);
   tabs.push(['overview', 'Overview'], ['diagnostics', 'Diagnostics']);
   if (caps.config) tabs.push(['config', 'Configuration']);
+  if (profileFor(def)?.key === 'windrose' && def.hostingMode !== 'Vm') tabs.push(['worlds', 'Worlds']);
   if (caps.players) tabs.push(['players', 'Players']);
   if (caps.mods) tabs.push(['mods', 'Mods']);
   tabs.push(['backups', 'Backups'], ['network', 'Network']);
@@ -160,7 +161,7 @@ function serverWorkspaceSections(def) {
   const groups = [
     ['overview', 'Overview', ['overview']],
     ['console', 'Console & players', ['console', 'players', 'admin']],
-    ['configuration', 'Configuration', ['config', 'access', 'network', 'settings']],
+    ['configuration', 'Configuration', ['config', 'worlds', 'access', 'network', 'settings']],
     ['content', 'Files & mods', ['files', 'mods']],
     ['maintenance', 'Maintenance', ['updates', 'backups', 'schedule']],
     ['diagnostics', 'Diagnostics', ['diagnostics']]
@@ -482,6 +483,7 @@ async function renderServerWorkspaceTab(def, tab) {
     else if (tab === 'overview') renderServerOverview(def, body);
     else if (tab === 'diagnostics') await renderServerDiagnostics(def, body);
     else if (tab === 'config') await renderServerConfig(def, body);
+    else if (tab === 'worlds') await renderWindroseWorlds(def, body);
     else if (tab === 'access') renderServerAccess(def, body);
     else if (tab === 'players') await renderServerPlayers(def, body);
     else if (tab === 'mods') renderServerMods(def, body);
@@ -628,6 +630,43 @@ async function renderServerDiagnostics(def, body) {
     <div class="tiny muted">${esc(result.note || '')} For persistent crash details, inspect the game and Agent logs.</div>`;
 }
 
+async function renderWindroseWorlds(def, body) {
+  const [worlds, archived] = await Promise.all([api(`/api/servers/${encodeURIComponent(def.id)}/windrose/worlds`),
+    api(`/api/servers/${encodeURIComponent(def.id)}/windrose/archived-worlds`)]);
+  if (SERVER_WORKSPACE.serverId !== def.id || SERVER_WORKSPACE.tab !== 'worlds') return;
+  const disabled = isReadOnly() || serverWorkspaceStatus(def.id).processState !== 'NotRunning';
+  const unavailable = disabled ? 'disabled' : '';
+  const rows = worlds.map(w => `<div class="sw-row"><div class="grow"><div class="sw-row-title">${esc(w.name)} ${w.active ? '<span class="badge">Active</span>' : ''}</div><div class="sw-row-meta mono">${esc(w.id)} · ${esc(w.storage)} / ${esc(w.version)}</div></div><button class="btn" ${w.active ? 'disabled' : unavailable} ${uiAction('windroseWorldAction',[def.id,w.id,'select'])}>Select</button><button class="btn" ${unavailable} ${uiAction('windroseWorldRename',[def.id,w.id,w.name])}>Rename</button><button class="btn danger" ${w.active ? 'disabled' : unavailable} ${uiAction('windroseWorldAction',[def.id,w.id,'archive'])}>Archive</button></div>`).join('');
+  const versions = [...new Set(worlds.map(w=>w.version))];
+  const archivedRows = archived.map(w => `<div class="sw-row"><div class="grow"><div class="sw-row-title">${esc(w.name)}</div><div class="sw-row-meta mono">${esc(w.id)} · ${esc(w.version)}</div></div><button class="btn" ${unavailable} ${uiAction('windroseWorldAction',[def.id,w.key,'restore'])}>Restore world</button></div>`).join('');
+  body.innerHTML = `<div class="sw-toolbar"><div><b>Windrose worlds</b><div class="tiny muted">Stop the server to select, rename, archive or import a world. Changes create a complete safety backup.</div></div><div class="spacer"></div><button class="btn" ${uiAction('serverWorkspaceRefreshTab',['worlds'])}>Refresh</button><button class="btn" ${uiAction('serverWorkspaceSetTab',['backups'])}>Backups</button></div>${rows || '<div class="sw-empty">Start Windrose once to generate the first world.</div>'}
+  <section class="sw-section"><h3>Archived worlds</h3>${archivedRows || '<div class="muted">No archived worlds.</div>'}</section>
+  <section class="sw-section"><h3>Import a world</h3><div class="tiny muted">Create a new world in the game client, or export an existing world. ZIP the world-ID folder or its contents (including WorldDescription.json and database files), then choose the matching installed version. Imports never overwrite an existing world.</div><div class="formgrid"><div class="field"><label>World ZIP (up to 100 MiB)</label><input id="windroseWorldZip" type="file" accept=".zip" ${unavailable}></div><div class="field"><label>World version</label><select id="windroseWorldVersion" ${unavailable}>${versions.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select></div></div><button class="btn primary" ${!versions.length ? 'disabled' : unavailable} ${uiAction('windroseImportWorld',[def.id])}>Import</button></section>
+  <div class="callout info">The active world can be configured in Game settings. Archive moves an inactive world out of the game's world directory; the safety archive remains available under Backups.</div>`;
+}
+async function windroseWorldAction(id, worldId, action, name) {
+  if (action === 'archive' && !confirm('Archive this inactive world? A full safety backup will be created.')) return;
+  try {
+    await api(`/api/servers/${encodeURIComponent(id)}/windrose/worlds/${action}`,{method:'POST',body:JSON.stringify({id:worldId,name})});
+    toast('World updated.','ok'); serverWorkspaceRefreshTab('worlds');
+  } catch(e) { toast(e.message,'err'); }
+}
+function windroseWorldRename(id,worldId,old) {
+  const name = prompt('World name',old);
+  if(name && name!==old) return windroseWorldAction(id,worldId,'rename',name);
+}
+async function windroseImportWorld(id) {
+  const file = $('#windroseWorldZip')?.files?.[0], version = $('#windroseWorldVersion')?.value;
+  if (!file || !version) return toast('Select a world ZIP and version.','err');
+  if (file.size > 100*1024*1024) return toast('World ZIP exceeds 100 MiB.','err');
+  const form = new FormData(); form.append('file',file); form.append('version',version);
+  try { await api(`/api/servers/${encodeURIComponent(id)}/windrose/import`,{method:'POST',body:form}); toast('World imported.','ok'); serverWorkspaceRefreshTab('worlds'); }
+  catch(e) { toast(e.message,'err'); }
+}
+window.windroseWorldAction = windroseWorldAction;
+window.windroseWorldRename = windroseWorldRename;
+window.windroseImportWorld = windroseImportWorld;
+
 async function renderServerConfig(def, body) {
   const result = await api(`/api/servers/${encodeURIComponent(def.id)}/config`);
   if (!result.schema) {
@@ -641,8 +680,10 @@ async function renderServerConfig(def, body) {
     for (const field of section.fields || []) fields += configField(field, configValue(values, field));
     fields += '</div></div>';
   }
-  const canApply = serverWorkspaceStatus(def.id).processState === 'Running' && !GSCUX.actions[def.id];
-  body.innerHTML = `<div class="sw-toolbar"><div><b data-gsc-i18n="Game configuration">Game configuration</b><div class="muted tiny" data-gsc-i18n="Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).">Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).</div></div><div class="spacer"></div><button class="btn" ${canApply ? '' : 'disabled'} title="Restart the running server using the saved game configuration" ${uiAction('action',[def.id,'apply'])} data-gsc-i18n="Restart to apply">Restart to apply</button><button class="btn primary" ${uiAction('serverWorkspaceSaveConfig',[def.id])} data-gsc-i18n="Save configuration">Save configuration</button></div>${fields}`;
+  const windrose = profileFor(def)?.key === 'windrose';
+  const canApply = !windrose && serverWorkspaceStatus(def.id).processState === 'Running' && !GSCUX.actions[def.id];
+  const canSave = !isReadOnly() && (!windrose || serverWorkspaceStatus(def.id).processState === 'NotRunning');
+  body.innerHTML = `<div class="sw-toolbar"><div><b data-gsc-i18n="Game configuration">Game configuration</b><div class="muted tiny" data-gsc-i18n="Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).">Save changes first. To apply them on a running server, use Restart to apply (this disconnects players).</div>${windrose ? '<div class="tiny muted">Stop Windrose before editing. A safety backup is taken and the world updater runs automatically.</div>' : ''}</div><div class="spacer"></div><button class="btn" ${canApply ? '' : 'disabled'} title="Restart the running server using the saved game configuration" ${uiAction('action',[def.id,'apply'])} data-gsc-i18n="Restart to apply">Restart to apply</button><button class="btn primary" ${canSave?'':'disabled'} ${uiAction('serverWorkspaceSaveConfig',[def.id])} data-gsc-i18n="Save configuration">Save configuration</button></div>${fields}`;
 }
 
 async function serverWorkspaceSaveConfig(id) {
@@ -651,6 +692,7 @@ async function serverWorkspaceSaveConfig(id) {
   try {
     await api(`/api/servers/${encodeURIComponent(id)}/config`, { method: 'PUT', body: JSON.stringify(values) });
     toast('Configuration saved.', 'ok');
+    await loadServers();
     serverWorkspaceRefreshTab('config');
   } catch (e) { toast('Save failed: ' + e.message, 'err'); }
 }
@@ -1288,11 +1330,13 @@ renderServerNetwork = function (def, body) {
   const rconInfo = profile?.caps?.rcon && def.rconPort
     ? `<div class="callout info"><b>RCON:</b> ${esc(def.rconHost || 'auto')}:${esc(def.rconPort)} is a separate administration endpoint. If you expose it beyond localhost/private LAN, add the matching firewall/NAT rule deliberately and protect it with a strong password.</div>`
     : '';
+  const windroseManaged = profile?.key === 'windrose';
   const portRows = ports.length
     ? ports.map(port => `<div class="sw-row"><div class="grow"><div class="sw-row-title">${esc(port.name || 'Game port')}</div><div class="sw-row-meta mono">${esc(formatNetworkPort(port))}</div></div></div>`).join('')
     : '<div class="sw-empty" data-gsc-i18n="This profile has no curated network ports yet.">This profile has no curated network ports yet.</div>';
 
   body.innerHTML = `<div class="sw-toolbar"><div><b data-gsc-i18n="Network">Network</b><div class="tiny muted" data-gsc-i18n="Game profile ports, collision reservations and firewall behavior.">Game profile ports, collision reservations and firewall behavior.</div></div></div><div class="sw-metrics"><div class="sw-metric"><span data-gsc-i18n="Profile">Profile</span><b>${esc(profile?.label || 'Custom')}</b></div><div class="sw-metric"><span data-gsc-i18n="Reservations">Reservations</span><b>${ports.length}</b></div><div class="sw-metric"><span data-gsc-i18n="Game ports">Game ports</span><b>${portCount}</b></div><div class="sw-metric"><span data-gsc-i18n="Profile defaults">Profile defaults</span><b>${profileCount}</b></div></div>${firewallInfo}${rconInfo}<div class="sw-section"><h3 data-gsc-i18n="Effective game ports">Effective game ports</h3><div class="tiny muted" style="margin-bottom:10px" data-gsc-i18n="These reservations prevent conflicting BareMetal servers on the same Agent and tell you what to allow/forward. Hyper-V guests have independent network stacks.">These reservations prevent conflicting BareMetal servers on the same Agent and tell you what to allow/forward. Hyper-V guests have independent network stacks.</div>${portRows}</div><details class="advanced"><summary data-gsc-i18n="Advanced port override">Advanced port override</summary><div class="advanced-body"><div class="field"><label data-gsc-i18n="One port or range per line">One port or range per line</label><textarea id="swNetworkPorts" class="mono" style="min-height:180px">${esc(ports.map(formatNetworkPort).join('\n'))}</textarea><div class="help" data-gsc-i18n="Format: UDP 2456-2457 Game or TCP 7777 Game/API. Keep this aligned with the actual game configuration.">Format: UDP 2456-2457 Game or TCP 7777 Game/API. Keep this aligned with the actual game configuration.</div></div><div class="sw-toolbar">${profilePorts.length ? `<button class="btn" ${uiAction('serverWorkspaceResetNetwork',[def.id])}>Reset to ${esc(profile.label)} defaults</button>` : ''}<div class="spacer"></div><button class="btn primary" ${uiAction('serverWorkspaceSaveNetwork',[def.id])} data-gsc-i18n="Save override">Save override</button></div></div></details>`;
+  if (windroseManaged) { body.querySelector('details.advanced')?.remove(); body.insertAdjacentHTML('beforeend', `<div class="callout info">Windrose direct connection ports are controlled in Game settings. TCP and UDP reservations are synchronized automatically. <button class="btn" ${uiAction('serverWorkspaceSetTab',['config'])}>Game settings</button></div>`); }
   body.insertAdjacentHTML('beforeend', `<div class="sw-section"><div class="sw-toolbar"><div><h3 data-gsc-i18n="Network diagnostics">Network diagnostics</h3><div class="tiny muted" data-gsc-i18n="Passive local socket check and configured Relay API health. No public game-port scan.">Passive local socket check and configured Relay API health. No public game-port scan.</div></div><div class="spacer"></div><button class="btn" type="button" ${uiAction('serverWorkspaceRunNetworkDiagnostics',[def.id])} data-gsc-i18n="Run diagnostics">Run diagnostics</button></div><div id="swNetworkDiagnosticsResult" class="tiny muted" data-gsc-i18n="Run a check to inspect local listening ports and Relay connectivity.">Run a check to inspect local listening ports and Relay connectivity.</div></div>`);
 };
 

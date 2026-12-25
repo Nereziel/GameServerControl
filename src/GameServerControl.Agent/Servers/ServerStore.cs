@@ -102,6 +102,25 @@ public sealed class ServerStore
     // A settings edit must read the *latest persisted* definition under the
     // same lock used by full server edits. Never write a stale Registry.Get()
     // snapshot back to disk merely to change the backup retention field.
+    public ServerDef SetWindrosePorts(string id, NetworkPort[] ports)
+    {
+        lock (_lock)
+        {
+            var list = LoadAll();
+            var idx = list.FindIndex(s => ServerIds.Equals(s.Id, id));
+            if (idx < 0) throw new KeyNotFoundException(id);
+            if (!WindroseLayout.Supports(list[idx])) throw new ArgumentException("Not a Windrose server.");
+            var updated = list[idx] with { NetworkPorts = ports };
+            Validate(updated);
+            ValidatePortConflicts(updated, list, id);
+            if ((list[idx].NetworkPorts ?? Array.Empty<NetworkPort>()).SequenceEqual(ports)) return list[idx];
+            list[idx] = updated;
+            SaveAll(list);
+            if (!_registry.Reload()) throw new IOException("Could not reload Windrose network reservations.");
+            return updated;
+        }
+    }
+
     public ServerDef SetBackupRetention(string id, int retention)
     {
         if (retention is < 1 or > 200)

@@ -31,7 +31,7 @@ public sealed class WindroseConfigTests
                 var path = Path.Combine(root, "R5", "Saved", "SaveProfiles", "Default", "RocksDB_v2", version,
                     "Worlds", worldId, "WorldDescription.json");
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path, """{"WorldDescription":{"WorldPresetType":"Medium","WorldSettings":{"UnknownVendorSetting":true}}}""");
+                File.WriteAllText(path, $$$"""{"WorldDescription":{"IslandId":"{{{worldId}}}","WorldName":"Test world","WorldPresetType":"Medium","WorldSettings":{"UnknownVendorSetting":true}}}""");
                 return path;
             }
             var older = World("0.9.0");
@@ -39,12 +39,16 @@ public sealed class WindroseConfigTests
             Assert.True(await config.WriteAsync(def, new()
             {
                 ["ServerName"] = "New", ["InviteCode"] = "ignored", ["Password"] = "secret",
-                ["IsPasswordProtected"] = "true", ["WorldPresetType"] = "Custom", ["MobHealthMultiplier"] = "1.5"
+                ["IsPasswordProtected"] = "true", ["UseDirectConnection"] = "true", ["DirectConnectionServerPort"] = "17777", ["UserSelectedRegion"] = "EU", ["WorldPresetType"] = "Custom", ["MobHealthMultiplier"] = "1.5"
             }, default));
             var identity = JsonNode.Parse(File.ReadAllText(serverPath))!["ServerDescription_Persistent"]!;
             Assert.Equal("generated", identity["PersistentServerId"]!.GetValue<string>());
-            Assert.Equal("testcode", identity["InviteCode"]!.GetValue<string>());
+            Assert.Equal("ignored", identity["InviteCode"]!.GetValue<string>());
             Assert.True(identity["IsPasswordProtected"]!.GetValue<bool>());
+            Assert.Equal(17777, identity["DirectConnectionServerPort"]!.GetValue<int>());
+            Assert.Equal("EU", identity["UserSelectedRegion"]!.GetValue<string>());
+            Assert.Equal(2, WindroseConfig.NetworkPorts(identity.AsObject()).Length);
+            Assert.Equal("0.10.0", Assert.Single(WindroseConfig.Worlds(def)).Version);
             Assert.Equal("Medium", JsonNode.Parse(File.ReadAllText(older))!["WorldDescription"]!["WorldPresetType"]!.GetValue<string>());
             Assert.True(JsonNode.Parse(File.ReadAllText(newer))!["WorldDescription"]!["WorldSettings"]!["UnknownVendorSetting"]!.GetValue<bool>());
             Assert.Equal("1.5", (await config.ReadAsync(def, default))["MobHealthMultiplier"]);

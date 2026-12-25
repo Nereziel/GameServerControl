@@ -692,7 +692,7 @@ function findNetworkConflict(ports){
   return null;
 }
 function resetNetworkDefaults(id){const d=SERVERS.find(x=>x.id===id),g=d?profileFor(d):null,ta=$('#networkPorts');if(ta)ta.value=(g?.ports||[]).map(formatNetworkPort).join('\n')}
-function profileOwnsNetwork(g){return g?.key==='valheim'||g?.key==='dragonwilds'}
+function profileOwnsNetwork(g){return g?.key==='valheim'||g?.key==='dragonwilds'||g?.key==='windrose'}
 function openNetwork(id){
   const d=SERVERS.find(x=>x.id===id);if(!d)return;const g=profileFor(d),ports=effectiveNetworkPorts(d),isVm=d.hostingMode==='Vm',isExe=/\.exe$/i.test(d.guestExePath||''),looksWindows=/^[A-Za-z]:[\\/]/.test(d.guestExePath||''),managed=profileOwnsNetwork(g);
   const fw=isVm
@@ -702,7 +702,7 @@ function openNetwork(id){
       : isExe
         ? `<div class="callout info"><b data-gsc-i18n="Windows Firewall:">Windows Firewall:</b> GameServerControl manages persistent inbound and outbound Allow rules for <span class="mono">${esc(d.guestExePath)}</span>. The ports below are currently used for collision detection, not firewall filtering.</div>`
         : '<div class="callout info" data-gsc-i18n="This server launches through a script/JAR rather than an .exe, so a reliable Windows program rule cannot be created yet. Port reservations still prevent accidental conflicts.">This server launches through a script/JAR rather than an .exe, so a reliable Windows program rule cannot be created yet. Port reservations still prevent accidental conflicts.</div>';
-  const managedHint=managed?`<div class="callout info"><b>${esc(g.label)} ports are profile-managed.</b> Change them in Configuration. GameServerControl will update the game launch arguments and these reservations together.</div>`:'';
+  const managedHint=managed?`<div class="callout info"><b>${esc(g.label)} ports are profile-managed.</b> Change them in Configuration. GameServerControl will synchronize the game settings and these reservations.</div>`:'';
   const defaults=!managed&&(g?.ports||[]).length?`<button class="btn" ${uiAction('resetNetworkDefaults',[id])}>Reset to ${esc(g.label)} defaults</button>`:'';
   const readOnly=managed?' readonly':'';
   const footer=managed
