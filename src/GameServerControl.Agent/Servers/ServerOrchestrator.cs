@@ -211,15 +211,11 @@ public sealed class ServerOrchestrator
     private async Task<Dictionary<string, string>?> BuildMetadataAsync(ServerDef def, CancellationToken ct)
     {
         if (def.GameType != GameType.Windrose && def.SteamAppId != "4129620") return null;
-        var candidates = new[]
-        {
-            Path.Combine(def.GuestWorkingDir, "R5", "ServerDescription.json"),
-            Path.Combine(def.GuestWorkingDir, "ServerDescription.json"),
-        };
-        var path = candidates.FirstOrDefault(File.Exists);
-        if (path is null) return null;
         try
         {
+            ct.ThrowIfCancellationRequested();
+            var path = WindroseConfig.ServerDescPath(def);
+            if (!File.Exists(path) || !WindroseLayout.IsSafeExisting(def.GuestWorkingDir, path)) return null;
             var text = await File.ReadAllTextAsync(path, ct);
             var section = (JsonNode.Parse(text) as JsonObject)?["ServerDescription_Persistent"] as JsonObject;
             var dict = new Dictionary<string, string>();
@@ -302,6 +298,19 @@ public sealed class ServerOrchestrator
             var readinessError = await _dragonwildsConfig.ValidateForStartAsync(def, ct);
             if (!string.IsNullOrWhiteSpace(readinessError))
                 return StartFailure(id, corr, readinessError);
+        }
+        if (WindroseLayout.Supports(def) && def.HostingMode == HostingMode.BareMetal &&
+            File.Exists(WindroseLayout.ServerDescription(def.GuestWorkingDir)))
+        {
+            try
+            {
+                var world = WindroseConfig.FindWorldDescPath(def);
+                if (world is not null && File.Exists(WindroseManagement.PendingMarker(def, world)))
+                    return StartFailure(id, corr, "Windrose world update is pending. Save Configuration again or restore a safety backup before starting.");
+                def = _store.SetWindrosePorts(def.Id, WindroseConfig.NetworkPorts(WindroseConfig.ReadServerSection(def)));
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException)
+            { return StartFailure(id, corr, "Windrose network configuration rejected: " + ex.Message); }
         }
         return def.HostingMode == HostingMode.BareMetal
             ? await StartBareMetalAsync(def, corr, ct)

@@ -92,8 +92,8 @@ if (manifestType != typeof(object))
 if (requestType != typeof(object) && commandType != typeof(object))
 {
     var properties = requestType.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name).OrderBy(x => x).ToArray();
-    var expected = new[] { "AfterSequence", "Command", "ConsoleGeneration", "ConsoleInput", "Force" }.OrderBy(x => x).ToArray();
-    Check(properties.SequenceEqual(expected), "ARCH-01: RunnerRequest may carry only command controls plus bounded console cursor metadata.");
+    var expected = new[] { "AfterSequence", "Command", "ConsoleGeneration", "ConsoleInput", "Force", "WorldDescriptionRelative" }.OrderBy(x => x).ToArray();
+    Check(properties.SequenceEqual(expected), "ARCH-01: RunnerRequest may carry only command controls plus bounded console cursor and Windrose world path metadata.");
 
     var ctor = requestType.GetConstructors().SingleOrDefault();
     var validate = requestType.GetMethod("Validate", BindingFlags.Public | BindingFlags.Instance);
@@ -102,10 +102,10 @@ if (requestType != typeof(object) && commandType != typeof(object))
         "ARCH-01: RunnerRequest.Validate() must return string?.");
     if (ctor is not null && validate is not null)
     {
-        object Cmd(string name, bool force = false, string? input = null, long? afterSequence = null, string? consoleGeneration = null)
+        object Cmd(string name, bool force = false, string? input = null, long? afterSequence = null, string? consoleGeneration = null, string? worldDescription = null)
         {
             var command = Enum.Parse(commandType, name);
-            return ctor.Invoke([command, force, input, afterSequence, consoleGeneration]);
+            return ctor.Invoke([command, force, input, afterSequence, consoleGeneration, worldDescription]);
         }
 
         var ping = Cmd("Ping");
@@ -130,6 +130,11 @@ if (requestType != typeof(object) && commandType != typeof(object))
         Check(validate.Invoke(blankGeneration, null) is string, "ARCH-01: blank console generation must be rejected.");
         Check(validate.Invoke(oversizedGeneration, null) is string, "ARCH-01: oversized console generation must be rejected.");
         Check(validate.Invoke(wrongGenerationCommand, null) is string, "ARCH-01: console generation must not be accepted for non-ConsoleState commands.");
+
+        var validWorld = Cmd("ApplyWindroseWorld", worldDescription: "R5/Saved/SaveProfiles/Default/RocksDB_v2/0.10.0/Worlds/0123456789abcdef0123456789abcdef/WorldDescription.json");
+        Check(validate.Invoke(validWorld, null) is null, "Windrose updater request should validate.");
+        Check(validate.Invoke(Cmd("ApplyWindroseWorld", worldDescription: "../outside.json"), null) is string, "Windrose updater must reject traversal.");
+        Check(validate.Invoke(Cmd("Start", worldDescription: "world.json"), null) is string, "World path is forbidden for other commands.");
 
         var json = JsonSerializer.Serialize(ping, requestType);
         Check(!json.Contains("Executable", StringComparison.OrdinalIgnoreCase)

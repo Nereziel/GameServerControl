@@ -140,6 +140,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<UpdateChecker>());
 builder.Services.AddSingleton<ValheimConfig>();
 builder.Services.AddSingleton<PalworldConfig>();
 builder.Services.AddSingleton<WindroseConfig>();
+builder.Services.AddSingleton<WindroseManagement>();
 builder.Services.AddSingleton<ZomboidConfig>();
 builder.Services.AddSingleton<ZomboidManagement>();
 builder.Services.AddSingleton<IDynamicSchemaExtension>(sp => sp.GetRequiredService<ZomboidConfig>());
@@ -322,6 +323,7 @@ api.MapPost("/auth/browser-key", (HttpContext ctx, LocalBrowserRegistration inpu
     }
 }).RequireAuthorization("admin");
 api.MapServerConfigFiles();
+api.MapWindrose();
 api.MapOperationalEndpoints();
 api.MapManagedHosts();
 
@@ -753,7 +755,7 @@ api.MapPost("/servers/{id}/rcon/command", async (string id, RconCommandRequest r
     return Results.Ok(result);
 });
 
-api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, LocalProcessService local, ZomboidManagement zomboid, CancellationToken ct) =>
+api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> values, ServerRegistry reg, GameConfigFactory factory, WindroseManagement windrose, ZomboidManagement zomboid, CancellationToken ct) =>
 {
     var def = reg.Get(id);
     if (def is null) return Results.NotFound();
@@ -765,11 +767,16 @@ api.MapPut("/servers/{id}/config", async (string id, Dictionary<string, string> 
         catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (Exception ex) when (ex is ArgumentException or IOException) { return Results.BadRequest(new { error = ex.Message }); }
     }
-    if (handler is WindroseConfig && def.HostingMode == HostingMode.BareMetal)
+    if (handler is WindroseConfig)
     {
-        var (ok, pid) = await local.ObserveProcessAsync(def, ct);
-        if (!ok || pid is not null)
-            return Results.Conflict(new { error = "Stop Windrose and verify it is stopped before editing configuration." });
+        try
+        {
+            await windrose.SaveAsync(def, values ?? new(), ct);
+            return Results.Ok(new { written = true });
+        }
+        catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or System.Text.Json.JsonException)
+        { return Results.BadRequest(new { error = ex.Message }); }
     }
 
     try

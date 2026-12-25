@@ -57,6 +57,19 @@ public sealed class RunnerProcessHost
 
         try
         {
+            if (_manifest.SteamAppId == WindroseLayout.AppId)
+            {
+                var description = WindroseLayout.ServerDescription(_manifest.WorkingDirectory);
+                if (File.Exists(description))
+                {
+                    if (!WindroseLayout.IsSafeExisting(_manifest.WorkingDirectory, description))
+                        return new RunnerResponse(false, "Unsafe Windrose server description.");
+                    var worldId = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(description, ct))?[WindroseLayout.PersistentSection]?["WorldIslandId"]?.ToString();
+                    if (WindroseLayout.IsWorldId(worldId) &&
+                        File.Exists(Path.Combine(WindroseLayout.Saved(_manifest.WorkingDirectory), ".gsc-windrose-pending-" + worldId)))
+                        return new RunnerResponse(false, "Windrose world updater is pending. Save configuration again or restore a safety backup.");
+                }
+            }
             if (!File.Exists(EffectiveExecutable))
                 return new RunnerResponse(false, $"Configured executable is missing or not accessible to the Runner service account: {_manifest.ExecutablePath}.");
             if (!Directory.Exists(_manifest.WorkingDirectory))
@@ -96,6 +109,43 @@ public sealed class RunnerProcessHost
         {
             _logger.LogError(ex, "Runner failed to start {Executable}", _manifest.ExecutablePath);
             return new RunnerResponse(false, ex.Message);
+        }
+    }
+
+    public async Task<RunnerResponse> ApplyWindroseWorldAsync(string relative, CancellationToken ct)
+    {
+        if (_manifest.SteamAppId != WindroseLayout.AppId)
+            return new RunnerResponse(false, "Updater is only available to Windrose.");
+        var root = _manifest.WorkingDirectory;
+        var description = Path.Combine(root, relative);
+        var executable = Path.Combine(root, "R5WorldDescriptionUpdater.exe");
+        if (!WindroseLayout.IsWorldDescription(root, description) ||
+            !WindroseLayout.IsSafeExisting(root, executable) || !File.Exists(executable))
+            return new RunnerResponse(false, "World description or vendor updater is missing or unsafe.");
+        var state = await FindAsync(ct);
+        if (!state.Ok || state.Pid is not null || RestartDesired)
+            return new RunnerResponse(false, "Stop Windrose before updating a world.");
+        try
+        {
+            var psi = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true };
+            psi.ArgumentList.Add(description);
+            using var process = Process.Start(psi);
+            if (process is null) return new RunnerResponse(false, "Could not launch vendor updater.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+            try { await process.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                return new RunnerResponse(false, "World updater timed out or was cancelled; restore the safety backup if needed.");
+            }
+            return process.ExitCode == 0 ? new RunnerResponse(true) :
+                new RunnerResponse(false, $"World updater failed (exit {process.ExitCode}); restore the safety backup if needed.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Windrose world updater failed.");
+            return new RunnerResponse(false, "World updater could not complete.");
         }
     }
 

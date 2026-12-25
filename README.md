@@ -83,17 +83,25 @@ executable, and exposes the game log from `R5/Saved/Logs/R5.log`. Allow at least
 35 GB of disk space. Start the server once, then stop it to generate both JSON
 configuration files. Use the invite code shown in Configuration to join the server.
 
-- Edit managed configuration only while the server is stopped. Preserve the generated server and world IDs.
-- The default connection mode uses invite codes. For direct IP, edit
-  `R5/ServerDescription.json` while stopped, enable `UseDirectConnection`, then
-  configure matching TCP and UDP port reservations in the server definition
-  (the default game port is 7777). Forward those ports if required.
-- World-rule changes also require running the vendor's
-  `R5WorldDescriptionUpdater.exe` against the active world's
-  `WorldDescription.json` before restarting. The panel does not execute this
-  external program automatically.
-- The backup target is `R5/Saved`. Stop before backing up; copy
-  `R5/ServerDescription.json` separately to retain server identity and connection settings.
+- Use **Configuration → Game settings** while stopped: server name, player limit,
+  invite code, password, region, bind addresses, direct-connection mode/port,
+  automatic recovery, multiple-instance opt-in, active-world name and difficulty
+  settings. The persistent server ID and active-world ID are displayed read-only.
+  Direct IP automatically reserves the same TCP and UDP port (default 7777).
+  Router forwarding remains an administrator task.
+- Use **Configuration → Worlds** to list existing worlds, select the active one,
+  rename, archive inactive worlds, recover archived worlds and import a world ZIP
+  (100 MiB compressed / 2 GiB expanded, matching the installed version). Create
+  a new world in the Windrose game client and import it; the server's first
+  start creates its initial world. No undocumented world database generation is used.
+- World settings and renames create a complete safety backup and automatically run
+  the installed vendor `R5WorldDescriptionUpdater.exe` under the per-server
+  low-privilege Runner. An updater failure is reported; restore the safety archive
+  before restarting if needed.
+- **Maintenance → Backups** includes all of `R5/Saved` and the generated
+  `ServerDescription.json`. Backups require a stopped game for database consistency.
+  Restores take a safety copy first and synchronize network reservations; legacy
+  saves-only archives leave the current server description intact.
 - Linux uses the official Windrose Docker image; its container lifecycle is
   not integrated with this SteamCMD installer. RCON and Hyper-V managed config
   are not supported.

@@ -104,6 +104,7 @@ public sealed class RunnerPipeServer
         RunnerCommand.Stop => _processHost.StopAsync(request.Force, ct),
         RunnerCommand.ConsoleState => Task.FromResult(_processHost.ConsoleState(request.AfterSequence, request.ConsoleGeneration)),
         RunnerCommand.SendConsoleInput => _processHost.SendConsoleInputAsync(request.ConsoleInput, ct),
+        RunnerCommand.ApplyWindroseWorld => _processHost.ApplyWindroseWorldAsync(request.WorldDescriptionRelative!, ct),
         RunnerCommand.KillExtras => _processHost.KillExtrasAsync(ct),
         _ => Task.FromResult(new RunnerResponse(false, "Unknown runner command."))
     };

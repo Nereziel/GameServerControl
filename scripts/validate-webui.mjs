@@ -330,4 +330,8 @@ try {
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
+
+// Windrose management must remain available alongside the generic workspace.
+await import('./test-windrose-management-ui.mjs');
 await import('./test-zomboid-management-ui.mjs');
+await import('./test-windrose-zomboid-coexistence.mjs');

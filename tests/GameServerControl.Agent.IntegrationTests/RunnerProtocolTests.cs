@@ -63,7 +63,7 @@ public sealed class RunnerProtocolTests
             .OrderBy(x => x)
             .ToArray();
 
-        Assert.Equal(new[] { "AfterSequence", "Command", "ConsoleGeneration", "ConsoleInput", "Force" }.OrderBy(x => x), names);
+        Assert.Equal(new[] { "AfterSequence", "Command", "ConsoleGeneration", "ConsoleInput", "Force", "WorldDescriptionRelative" }.OrderBy(x => x), names);
     }
 
     [Fact]
@@ -72,21 +72,9 @@ public sealed class RunnerProtocolTests
         var property = typeof(RunnerRequest).GetProperty("AfterSequence", BindingFlags.Public | BindingFlags.Instance);
         Assert.NotNull(property);
 
-        var ctor = typeof(RunnerRequest).GetConstructors().Single();
-        var parameters = ctor.GetParameters();
-        var validArgs = parameters.Length == 5
-            ? new object?[] { RunnerCommand.ConsoleState, false, null, 12L, null }
-            : new object?[] { RunnerCommand.ConsoleState, false, null, 12L };
-        var negativeArgs = parameters.Length == 5
-            ? new object?[] { RunnerCommand.ConsoleState, false, null, -1L, null }
-            : new object?[] { RunnerCommand.ConsoleState, false, null, -1L };
-        var wrongCommandArgs = parameters.Length == 5
-            ? new object?[] { RunnerCommand.Start, false, null, 12L, null }
-            : new object?[] { RunnerCommand.Start, false, null, 12L };
-
-        var valid = (RunnerRequest)ctor.Invoke(validArgs);
-        var negative = (RunnerRequest)ctor.Invoke(negativeArgs);
-        var wrongCommand = (RunnerRequest)ctor.Invoke(wrongCommandArgs);
+        var valid = new RunnerRequest(RunnerCommand.ConsoleState, AfterSequence: 12L);
+        var negative = new RunnerRequest(RunnerCommand.ConsoleState, AfterSequence: -1L);
+        var wrongCommand = new RunnerRequest(RunnerCommand.Start, AfterSequence: 12L);
 
         Assert.Null(valid.Validate());
         Assert.NotNull(negative.Validate());
@@ -99,13 +87,10 @@ public sealed class RunnerProtocolTests
         var property = typeof(RunnerRequest).GetProperty("ConsoleGeneration", BindingFlags.Public | BindingFlags.Instance);
         Assert.NotNull(property);
 
-        var ctor = typeof(RunnerRequest).GetConstructors().Single();
-        Assert.Equal(5, ctor.GetParameters().Length);
-
-        var valid = (RunnerRequest)ctor.Invoke(new object?[] { RunnerCommand.ConsoleState, false, null, 12L, "0123456789abcdef0123456789abcdef" });
-        var wrongCommand = (RunnerRequest)ctor.Invoke(new object?[] { RunnerCommand.Start, false, null, null, "0123456789abcdef0123456789abcdef" });
-        var blank = (RunnerRequest)ctor.Invoke(new object?[] { RunnerCommand.ConsoleState, false, null, 12L, " " });
-        var oversized = (RunnerRequest)ctor.Invoke(new object?[] { RunnerCommand.ConsoleState, false, null, 12L, new string('g', 129) });
+        var valid = new RunnerRequest(RunnerCommand.ConsoleState, AfterSequence: 12L, ConsoleGeneration: "0123456789abcdef0123456789abcdef");
+        var wrongCommand = new RunnerRequest(RunnerCommand.Start, ConsoleGeneration: "0123456789abcdef0123456789abcdef");
+        var blank = new RunnerRequest(RunnerCommand.ConsoleState, AfterSequence: 12L, ConsoleGeneration: " ");
+        var oversized = new RunnerRequest(RunnerCommand.ConsoleState, AfterSequence: 12L, ConsoleGeneration: new string('g', 129));
 
         Assert.Null(valid.Validate());
         Assert.NotNull(wrongCommand.Validate());

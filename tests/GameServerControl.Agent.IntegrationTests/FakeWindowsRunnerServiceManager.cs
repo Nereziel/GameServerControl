@@ -50,6 +50,14 @@ public sealed class FakeWindowsRunnerServiceManager : IWindowsRunnerServiceManag
     public Task<RunnerResponse> SendConsoleInputAsync(ServerDef def, string command, CancellationToken ct = default) =>
         Task.FromResult(new RunnerResponse(true));
 
+    public RunnerResponse WindroseUpdaterResponse { get; set; } = new(true);
+    public int WindroseUpdaterCalls { get; private set; }
+    public Task<RunnerResponse> ApplyWindroseWorldAsync(ServerDef def, string relative, CancellationToken ct = default)
+    {
+        WindroseUpdaterCalls++;
+        return Task.FromResult(WindroseUpdaterResponse);
+    }
+
     public Task<RunnerResponse> KillExtrasAsync(ServerDef def, CancellationToken ct = default) =>
         Task.FromResult(new RunnerResponse(true));
 

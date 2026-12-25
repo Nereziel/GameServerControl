@@ -142,6 +142,16 @@ public sealed class WindowsRunnerServiceManager : IWindowsRunnerServiceManager
     public async Task<RunnerResponse> SendConsoleInputAsync(ServerDef def, string command, CancellationToken ct = default) =>
         await SendForServerAsync(def, new RunnerRequest(RunnerCommand.SendConsoleInput, ConsoleInput: command), ct);
 
+    public async Task<RunnerResponse> ApplyWindroseWorldAsync(ServerDef def, string relative, CancellationToken ct = default)
+    {
+        if (!Supports(def) || !WindroseLayout.Supports(def)) return new RunnerResponse(false, "Windrose Runner required.");
+        var provision = await EnsureProvisionedAsync(def, ct);
+        if (!provision.Ok) return new RunnerResponse(false, provision.Error);
+        // Never retry a database mutation after an ambiguous pipe failure.
+        return await _client.SendAsync(provision.Identity,
+            new RunnerRequest(RunnerCommand.ApplyWindroseWorld, WorldDescriptionRelative: relative), ct);
+    }
+
     public async Task<RunnerResponse> KillExtrasAsync(ServerDef def, CancellationToken ct = default) =>
         await SendForServerAsync(def, new RunnerRequest(RunnerCommand.KillExtras), ct);
 
@@ -402,7 +412,7 @@ public sealed class WindowsRunnerServiceManager : IWindowsRunnerServiceManager
                 def.GuestWorkingDir,
                 def.StartArgs ?? Array.Empty<string>(),
                 interactive,
-                def.SteamAppId,
+                WindroseLayout.Supports(def) ? WindroseLayout.AppId : def.SteamAppId,
                 def.StopProcessNames,
                 autoStart);
             if (manifest.Validate() is { } validation) return ProvisionResult.Fail(validation);
@@ -471,7 +481,7 @@ public sealed class WindowsRunnerServiceManager : IWindowsRunnerServiceManager
             def.GuestExePath,
             def.GuestWorkingDir,
             StartArgs = def.StartArgs ?? Array.Empty<string>(),
-            def.SteamAppId,
+            SteamAppId = WindroseLayout.Supports(def) ? WindroseLayout.AppId : def.SteamAppId,
             StopProcessNames = def.StopProcessNames ?? Array.Empty<string>(),
             SaveDirs = def.SaveDirs ?? Array.Empty<string>(),
             def.ScheduledTaskName,

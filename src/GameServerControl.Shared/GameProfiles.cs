@@ -106,7 +106,7 @@ public static class GameProfiles
         new("windrose", "Windrose", "🌹", GameType.Windrose, "4129620", "WindroseServer", @"R5\Binaries\Win64\WindroseServer-Win64-Shipping.exe",
             new[]{ "-log" }, new[]{ @"{root}\R5\Saved" }, @"{root}\R5\Saved\Logs\R5.log",
             new GameCapabilities(ManagedConfig: true, LiveLog: true, HyperV: false, ConsoleMode: GameConsoleMode.LogOnly),
-            Notes: "Windows SteamCMD install. Start once and stop before editing configuration. Invite-code connections are the default; direct IP requires matching TCP and UDP port reservations (normally 7777). World-rule changes require the vendor world updater before restart. Linux hosting uses the vendor Docker image, not this installer.",
+            Notes: "Windows SteamCMD install. Start once and stop before editing configuration. Invite-code connections are the default; direct IP synchronizes TCP/UDP reservations. The Worlds tab manages existing worlds and imports; world-rule changes use the vendor updater. Linux hosting uses the vendor Docker image, not this installer.",
             Installable: true, EstimatedSize: "~35 GB disk recommended", WindowsOnlyInstallation: true),
 
         new("enshrouded", "Enshrouded", "🔥", GameType.SteamGeneric, "2278520", "EnshroudedServer", "enshrouded_server.exe",

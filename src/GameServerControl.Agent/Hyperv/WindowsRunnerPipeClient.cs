@@ -42,7 +42,12 @@ public sealed class WindowsRunnerPipeClient
         try
         {
             using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            operationCts.CancelAfter(request.Command == RunnerCommand.Stop ? TimeSpan.FromSeconds(75) : OperationTimeout);
+            operationCts.CancelAfter(request.Command switch
+            {
+                RunnerCommand.ApplyWindroseWorld => TimeSpan.FromMinutes(3),
+                RunnerCommand.Stop => TimeSpan.FromSeconds(75),
+                _ => OperationTimeout
+            });
 
             await using var pipe = new NamedPipeClientStream(
                 ".",
