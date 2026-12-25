@@ -3,7 +3,12 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 
 const source = fs.readFileSync('src/GameServerControl.Agent/WebUi/server-workspace.js', 'utf8');
-const extract = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+const extract = (start, end) => {
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, start);
+  return source.slice(from, to);
+};
 const body = { innerHTML: '' };
 let readOnly = false;
 let selected;
@@ -25,7 +30,7 @@ const ctx = vm.createContext({
 });
 vm.runInContext([
   extract('function serverWorkspaceStatus(', '// Keep existing leaf routes'),
-  source.slice(source.indexOf('async function renderServerWorkspaceTab(')).split('\n}\n')[0] + '\n}',
+  extract('async function renderServerWorkspaceTab(', '// The public join address comes exclusively'),
   extract('async function renderServerConfig(', 'async function serverWorkspaceSaveConfig('),
 ].join('\n'), ctx);
 
