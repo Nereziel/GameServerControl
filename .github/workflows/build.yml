@@ -6,18 +6,39 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+  schedule:
+    - cron: "23 2 * * *"
 
 concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
+  group: build-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  scope:
+    name: Select CI check scope
+    runs-on: ubuntu-24.04
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - name: Checkout comparison history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Select full package checks
+        id: scope
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-full-checks.mjs
+
   windows-build:
     name: Windows agent + runner + web UI + tray
     runs-on: windows-latest
+    needs: scope
 
     steps:
       - name: Checkout
@@ -27,6 +48,18 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-build-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build (Release)
+        run: dotnet build -c Release --no-restore
 
       - name: Validate PowerShell installers
         shell: pwsh
@@ -85,12 +118,6 @@ jobs:
       - name: Validate backup workspace UI
         run: node scripts/validate-backup-ui.mjs
 
-      - name: Restore
-        run: dotnet restore
-
-      - name: Build (Release)
-        run: dotnet build -c Release --no-restore
-
       # Test a disposable self-contained Agent payload without uploading release assets.
       - name: Exercise self-contained win-x64 Agent
         shell: pwsh
@@ -99,9 +126,16 @@ jobs:
           dotnet publish src/GameServerControl.Agent -c Release -r win-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
           if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
+
+      - name: Exercise Windows native upgrade and stability
+        if: needs.scope.outputs.full != 'false'
+        shell: pwsh
+        run: |
+          $version = (node scripts/version.mjs current | Out-String).Trim()
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
 
       - name: Exercise complete Windows installer and Runner rollback
+        if: needs.scope.outputs.full != 'false'
         shell: pwsh
         run: |
           $version = (node scripts/version.mjs current | Out-String).Trim()
@@ -112,6 +146,7 @@ jobs:
   linux-build:
     name: Linux agent + web UI + relay
     runs-on: ubuntu-24.04
+    needs: scope
 
     steps:
       - name: Checkout
@@ -121,6 +156,18 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-build-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+
+      - name: Build Agent (Release)
+        run: dotnet build src/GameServerControl.Agent -c Release
+
+      - name: Build Relay (Release)
+        run: dotnet build src/GameServerControl.Relay -c Release
 
       - name: Validate Linux installers
         run: |
@@ -166,6 +213,9 @@ jobs:
       - name: Validate release workflow gate
         run: node scripts/validate-release-workflow.mjs
 
+      - name: Validate conditional CI scope
+        run: node scripts/test-ci-full-checks.mjs
+
       - name: Validate ReadOnly Web UI
         run: node scripts/validate-readonly-ui.mjs
 
@@ -205,6 +255,12 @@ jobs:
       - name: Validate backup workspace UI
         run: node scripts/validate-backup-ui.mjs
 
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-v1-${{ hashFiles('src/GameServerControl.Cloud/package-lock.json') }}
+
       - name: Validate Cloudflare Worker bundle
         working-directory: src/GameServerControl.Cloud
         run: |
@@ -226,23 +282,8 @@ jobs:
           npx wrangler deploy --dry-run --secrets-file /tmp/gsc-cloud-ci-secrets.json --outdir ../../publish/Cloud-worker
           rm -f /tmp/gsc-cloud-ci-secrets.json
 
-      - name: Restore Shared
-        run: dotnet restore src/GameServerControl.Shared
-
       - name: Validate Valheim + Dragonwilds profile contracts
         run: dotnet run --project tools/GameServerControl.ProfileCheck -c Release
-
-      - name: Restore Agent
-        run: dotnet restore src/GameServerControl.Agent
-
-      - name: Build Agent (Release)
-        run: dotnet build src/GameServerControl.Agent -c Release --no-restore
-
-      - name: Restore Relay
-        run: dotnet restore src/GameServerControl.Relay
-
-      - name: Build Relay (Release)
-        run: dotnet build src/GameServerControl.Relay -c Release --no-restore
 
       # Test a disposable self-contained Agent payload without uploading release assets.
       - name: Exercise self-contained linux-x64 Agent
@@ -252,8 +293,15 @@ jobs:
           dotnet publish src/GameServerControl.Agent -c Release -r linux-x64 --self-contained true -p:IncludeSourceRevisionInInformationalVersion=false -o publish/Agent-smoke
           if ($LASTEXITCODE -ne 0) { throw 'Agent package build failed.' }
           ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version
+
+      - name: Exercise Linux native upgrade and stability
+        if: needs.scope.outputs.full != 'false'
+        shell: pwsh
+        run: |
+          $version = (node scripts/version.mjs current | Out-String).Trim()
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
           if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }
 
       - name: Exercise complete Linux release installer and failure recovery
+        if: needs.scope.outputs.full != 'false'
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash scripts/test-linux-full-installer.sh publish/Agent-smoke "$(node scripts/version.mjs current)"
