@@ -20,7 +20,7 @@ profileToGame = function (p) {
     gameType: p.gameType || 'SteamGeneric',
     rconPort: p.defaultRconPort ?? null,
     note: p.notes || '',
-    installable: !!p.installable,
+    installable: !!(p.hostInstallable ?? p.installable),
     ports: p.defaultPorts || [],
     caps: {
       config: !!c.managedConfig,

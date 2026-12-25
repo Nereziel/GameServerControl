@@ -282,7 +282,7 @@ public static class ConfigSchemas
         new ConfigSection("World rules", new[]
         {
             new ConfigField("WorldPresetType", "World preset", ConfigFieldType.Choice,
-                Description: "Bundle of difficulty settings applied to the loaded world. 'Custom' lets the individual sliders below take effect — otherwise the engine forces preset defaults on next start.",
+                Description: "After changing world rules, run the official R5WorldDescriptionUpdater.exe with the active WorldDescription.json while stopped. Bundle of difficulty settings applied to the loaded world. 'Custom' lets the individual sliders below take effect — otherwise the engine forces preset defaults on next start.",
                 Choices: new[] { "Easy", "Medium", "Hard", "Custom" }, Default: "Medium"),
             new ConfigField("MobHealthMultiplier", "Mob health", ConfigFieldType.Decimal,
                 Description: "Enemy HP multiplier. Only takes effect when preset = Custom.",

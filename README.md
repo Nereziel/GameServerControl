@@ -43,6 +43,31 @@ The built-in web dashboard is served by the Agent itself. For remote/public acce
 - Release artifacts bundle .NET 10 LTS (Agent, Runner, Relay and Tray); no preinstalled .NET runtime or PowerShell 7 is required. The Agent embeds PowerShell 7.6 LTS. Windows installation continues to use Windows PowerShell 5.1.
 - Hosts must meet the [.NET 10 supported OS and native dependency requirements](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md); release binaries target x64. Older unsupported operating systems are not guaranteed to work.
 
+## Windrose dedicated server
+
+On Windows, choose **Windrose** in Add server → Install. The Agent installs
+Steam app `4129620` anonymously through SteamCMD, registers the actual shipping
+executable, and exposes the game log from `R5/Saved/Logs/R5.log`. Allow at least
+35 GB of disk space. Start the server once, then stop it to generate both JSON
+configuration files. Use the invite code shown in Configuration to join the server.
+
+- Edit managed configuration only while the server is stopped. Preserve the generated server and world IDs.
+- The default connection mode uses invite codes. For direct IP, edit
+  `R5/ServerDescription.json` while stopped, enable `UseDirectConnection`, then
+  configure matching TCP and UDP port reservations in the server definition
+  (the default game port is 7777). Forward those ports if required.
+- World-rule changes also require running the vendor's
+  `R5WorldDescriptionUpdater.exe` against the active world's
+  `WorldDescription.json` before restarting. The panel does not execute this
+  external program automatically.
+- The backup target is `R5/Saved`. Stop before backing up; copy
+  `R5/ServerDescription.json` separately to retain server identity and connection settings.
+- Linux uses the official Windrose Docker image; its container lifecycle is
+  not integrated with this SteamCMD installer. RCON and Hyper-V managed config
+  are not supported.
+
+See the [official dedicated server guide](https://playwindrose.com/dedicated-server-guide).
+
 ## Release validation
 
 The Release workflow validates the exact selected commit, including the full Windows/Linux runtime integration suite and a real Windows Task Scheduler callback. Each platform starts its self-contained Agent payload on an isolated loopback port, checks authenticated health/version, UI assets and access restrictions, then simulates replacing the payload using the installer state-copy function and verifies the preserved credentials.

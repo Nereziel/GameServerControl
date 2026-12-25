@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using GameServerControl.Shared;
@@ -28,8 +29,23 @@ public sealed class WindroseConfig : IGameConfig
 
     // ---------- file paths ----------
 
-    private static string ServerDescPath(ServerDef def) =>
-        Path.Combine(def.GuestWorkingDir, "R5", "ServerDescription.json");
+    private static string ServerDescPath(ServerDef def)
+    {
+        var standard = Path.Combine(def.GuestWorkingDir, "R5", "ServerDescription.json");
+        var legacy = Path.Combine(def.GuestWorkingDir, "ServerDescription.json");
+        return File.Exists(standard) || !File.Exists(legacy) ? standard : legacy;
+    }
+
+    private static bool SafeExistingFile(ServerDef def, string path)
+    {
+        if (!PathContainment.IsWithinRoot(def.GuestWorkingDir, path) || !File.Exists(path)) return false;
+        var root = Path.GetFullPath(def.GuestWorkingDir);
+        for (var item = path; PathContainment.IsWithinRoot(root, item); item = Path.GetDirectoryName(item)!)
+        {
+            if (File.GetAttributes(item).HasFlag(FileAttributes.ReparsePoint)) return false;
+        }
+        return true;
+    }
 
     /// <summary>
     /// Locates WorldDescription.json by reading the WorldIslandId from
@@ -39,7 +55,7 @@ public sealed class WindroseConfig : IGameConfig
     private static string? FindWorldDescPath(ServerDef def)
     {
         var sdp = ServerDescPath(def);
-        if (!File.Exists(sdp)) return null;
+        if (!SafeExistingFile(def, sdp)) return null;
         string worldId;
         try
         {
@@ -47,16 +63,17 @@ public sealed class WindroseConfig : IGameConfig
             worldId = (JsonNode.Parse(content) as JsonObject)?[PersistentSection]?["WorldIslandId"]?.ToString() ?? "";
         }
         catch { return null; }
-        if (string.IsNullOrWhiteSpace(worldId)) return null;
+        if (string.IsNullOrWhiteSpace(worldId) || !worldId.All(char.IsAsciiHexDigit) || worldId.Length != 32) return null;
 
         var rocksRoot = Path.Combine(def.GuestWorkingDir, "R5", "Saved", "SaveProfiles", "Default", "RocksDB_v2");
         if (!Directory.Exists(rocksRoot)) return null;
 
-        // Game-version dirs like "0.10.0", "0.11.0", ...; pick the newest by string sort.
-        foreach (var versionDir in Directory.EnumerateDirectories(rocksRoot).OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+        // Sort numerically: 0.10.0 is newer than 0.9.0.
+        foreach (var versionDir in Directory.EnumerateDirectories(rocksRoot)
+            .OrderByDescending(d => Version.TryParse(Path.GetFileName(d), out var version) ? version : new Version(0, 0)))
         {
             var candidate = Path.Combine(versionDir, "Worlds", worldId, "WorldDescription.json");
-            if (File.Exists(candidate)) return candidate;
+            if (SafeExistingFile(def, candidate)) return candidate;
         }
         return null;
     }
@@ -126,7 +143,7 @@ public sealed class WindroseConfig : IGameConfig
     private async Task ReadServerDescAsync(ServerDef def, Dictionary<string, string> dict, CancellationToken ct)
     {
         var path = ServerDescPath(def);
-        if (!File.Exists(path)) return;
+        if (!SafeExistingFile(def, path)) return;
         try
         {
             var text = await File.ReadAllTextAsync(path, ct);
@@ -230,9 +247,11 @@ public sealed class WindroseConfig : IGameConfig
             else worldOps[k] = v;
         }
 
+        // Do not write a partial configuration before the game creates its identity/world.
+        if (serverOps.Count > 0 && !SafeExistingFile(def, ServerDescPath(def))) return false;
+        if (worldOps.Count > 0 && FindWorldDescPath(def) is null) return false;
         var okServer = serverOps.Count == 0 || await WriteServerDescAsync(def, serverOps, ct);
-        var okWorld  = worldOps.Count  == 0 || await WriteWorldDescAsync(def, worldOps, ct);
-        return okServer && okWorld;
+        return okServer && (worldOps.Count == 0 || await WriteWorldDescAsync(def, worldOps, ct));
     }
 
     private async Task<bool> WriteServerDescAsync(ServerDef def, Dictionary<string, string> values, CancellationToken ct)
@@ -240,29 +259,25 @@ public sealed class WindroseConfig : IGameConfig
         var path = ServerDescPath(def);
         try
         {
-            JsonObject root;
-            if (File.Exists(path))
+            if (!SafeExistingFile(def, path)) return false;
+            var text = await File.ReadAllTextAsync(path, ct);
+            if (JsonNode.Parse(text) is not JsonObject root ||
+                root[PersistentSection] is not JsonObject section) return false;
+            foreach (var key in ServerKeys)
             {
-                var text = await File.ReadAllTextAsync(path, ct);
-                root = (JsonNode.Parse(text) as JsonObject) ?? new JsonObject();
-            }
-            else
-            {
-                root = new JsonObject();
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                if (key == "InviteCode" || !values.TryGetValue(key, out var value)) continue;
+                section[key] = ParseTypedServer(key, value);
             }
 
-            if (root[PersistentSection] is not JsonObject section)
+            // The game requires the protection flag and password to agree.
+            if (values.ContainsKey("Password") || values.ContainsKey("IsPasswordProtected"))
             {
-                section = new JsonObject();
-                root[PersistentSection] = section;
+                var protectedByPassword = !string.IsNullOrEmpty(section["Password"]?.ToString());
+                if (values.TryGetValue("IsPasswordProtected", out var requested) &&
+                    (requested.Equals("true", StringComparison.OrdinalIgnoreCase) || requested == "1") != protectedByPassword)
+                    return false;
+                section["IsPasswordProtected"] = protectedByPassword;
             }
-            foreach (var (k, v) in values)
-            {
-                if (k.Equals("InviteCode", StringComparison.OrdinalIgnoreCase)) continue; // server-managed
-                section[k] = ParseTypedServer(k, v);
-            }
-
             return await WriteJsonAtomicAsync(path, root, ct);
         }
         catch (Exception ex)
@@ -299,16 +314,9 @@ public sealed class WindroseConfig : IGameConfig
             if (values.TryGetValue("WorldPresetType", out var preset))
             {
                 world["WorldPresetType"] = preset;
-                // Switching to a non-custom preset: clear WorldSettings (engine would do this anyway).
+                // Leave vendor/unknown settings intact; presets are applied by the game updater.
                 if (!preset.Equals("Custom", StringComparison.OrdinalIgnoreCase))
-                {
-                    world["WorldSettings"] = new JsonObject
-                    {
-                        ["BoolParameters"]  = new JsonObject(),
-                        ["FloatParameters"] = new JsonObject(),
-                        ["TagParameters"]   = new JsonObject(),
-                    };
-                }
+                    return await WriteJsonAtomicAsync(path, root, ct);
             }
             else if (anyCustom)
             {
@@ -330,13 +338,13 @@ public sealed class WindroseConfig : IGameConfig
             var floats = settings["FloatParameters"] as JsonObject ?? new JsonObject();
             var bools  = settings["BoolParameters"]  as JsonObject ?? new JsonObject();
             var tags   = settings["TagParameters"]   as JsonObject ?? new JsonObject();
-            settings["FloatParameters"] = floats;
-            settings["BoolParameters"]  = bools;
-            settings["TagParameters"]   = tags;
+            if (settings["FloatParameters"] is not JsonObject) settings["FloatParameters"] = floats;
+            if (settings["BoolParameters"] is not JsonObject) settings["BoolParameters"] = bools;
+            if (settings["TagParameters"] is not JsonObject) settings["TagParameters"] = tags;
 
             foreach (var (k, v) in values)
             {
-                if (FloatTagNames.TryGetValue(k, out var ftag) && double.TryParse(v, out var d))
+                if (FloatTagNames.TryGetValue(k, out var ftag) && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && double.IsFinite(d))
                     floats[TagNameKey(ftag)] = JsonValue.Create(d);
                 else if (BoolTagNames.TryGetValue(k, out var btag))
                     bools[TagNameKey(btag)] = JsonValue.Create(v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1");
@@ -358,11 +366,16 @@ public sealed class WindroseConfig : IGameConfig
     private static async Task<bool> WriteJsonAtomicAsync(string path, JsonObject root, CancellationToken ct)
     {
         var json = JsonSerializer.Serialize(root, new JsonSerializerOptions { WriteIndented = true });
-        var tmp = path + ".tmp";
-        await File.WriteAllTextAsync(tmp, json, ct);
-        if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
-        else File.Move(tmp, path);
-        return true;
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            await using (var writer = new StreamWriter(stream))
+                await writer.WriteAsync(json.AsMemory(), ct);
+            File.Replace(tmp, path, destinationBackupFileName: null);
+            return true;
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
     private static JsonNode? ParseTypedServer(string key, string raw)

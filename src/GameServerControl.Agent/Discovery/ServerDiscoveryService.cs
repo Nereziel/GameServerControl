@@ -42,7 +42,7 @@ public sealed class ServerDiscoveryService
     // games we still set the Linux field — it just won't ever match an install on disk.
     private static readonly KnownGame[] KnownGames =
     {
-        new("windrose",      "Windrose",                 "4129620",  @"WindroseServer.exe",                                       "WindroseServer.sh"),
+        new("windrose",      "Windrose",                 "4129620",  @"R5\Binaries\Win64\WindroseServer-Win64-Shipping.exe",                                       "WindroseServer.sh"),
         new("valheim",       "Valheim",                  "896660",   "valheim_server.exe",                                        "start_server_xterm.sh"),
         new("dragonwilds",   "RuneScape: Dragonwilds",  "4019830",  "RSDragonwilds.exe",                                         "RSDragonwildsServer.sh"),
         new("satisfactory",  "Satisfactory",             "1690800",  "FactoryServer.exe",                                         "FactoryServer.sh"),
