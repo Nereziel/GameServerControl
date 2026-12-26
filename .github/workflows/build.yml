@@ -132,7 +132,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (node scripts/version.mjs current | Out-String).Trim()
-          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
+          ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromPublished -SoakSeconds 120 -AsService
 
       - name: Exercise complete Windows installer and Runner rollback
         if: needs.scope.outputs.full != 'false'
@@ -286,7 +286,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (node scripts/version.mjs current | Out-String).Trim()
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromV121 -SoakSeconds 120 -AsService
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT pwsh -NoProfile -File ./scripts/test-agent-package.ps1 -PackageDirectory publish/Agent-smoke -ExpectedVersion $version -UpgradeFromPublished -SoakSeconds 120 -AsService
           if ($LASTEXITCODE -ne 0) { throw 'Native Linux service upgrade failed.' }
 
       - name: Exercise complete Linux release installer and failure recovery
