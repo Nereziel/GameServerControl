@@ -51,8 +51,8 @@ Settings are VPS-wide (all Agents using the same Relay token). The authenticated
 Upgrade all Agents before enabling leases. Old Agents and old Relay hosts remain
 compatible with the existing route API; an unconfigured VPS retains legacy forwarding.
 
-* Strict forwarding requires `python3`, `nft` and the matching
-  `iptables-{nft,legacy}-restore` program. It uses an independent nftables
+* Saving VPS security settings requires `python3`, `nft` and the matching
+  `iptables-{nft,legacy}-restore` program. Strict forwarding uses an independent nftables
   forward hook to deny unapproved public-interface ↔ Tailscale traffic, even
   if Tailscale moves an ACCEPT rule ahead of the iptables rules. Do not enable
   this mode on a shared exit node/subnet router unless this restriction is desired.

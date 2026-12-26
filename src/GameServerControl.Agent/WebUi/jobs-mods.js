@@ -172,6 +172,7 @@ window.openGlobalSettings=function(){
 
 async function renderGlobalSettings(){
   const root=$('#settingsRoot');if(!root)return;
+  const epoch=HOST_SWITCH_EPOCH;
   if(ACTIVE_HOST_ID==='all'){
     root.innerHTML='<div class="sw-section"><h3 data-gsc-i18n="Network &amp; Relay">Network & Relay</h3><p class="muted" data-gsc-i18n="Select a computer in the sidebar to configure that Agent&#39;s Relay connection.">Select a computer in the sidebar to configure that Agent\'s Relay connection.</p></div>';
     return;
@@ -179,17 +180,17 @@ async function renderGlobalSettings(){
   root.innerHTML='<div class="muted" data-gsc-i18n="Loading Agent settings…">Loading Agent settings…</div>';
   try{
     const status=await api('/api/settings/public-relay');
-    if(!root.isConnected)return;
+    if(!root.isConnected||epoch!==HOST_SWITCH_EPOCH)return;
     const configured=!!status.configured,reachable=!!status.reachable;
     const stateClass=configured?(reachable?'up':'warn'):'down';
     const stateText=!configured?'Not configured':reachable?'Connected':'Configured, unreachable';
     const tokenHint=status.apiTokenConfigured?'Token is configured — leave blank to keep it.':'Paste the token printed by the VPS Relay installer.';
     root.innerHTML=`<div class="dashboard-section-head"><div><h2 data-gsc-i18n="Network &amp; Relay">Network & Relay</h2><p data-gsc-i18n="Agent-wide Relay settings shared by all game servers on this computer.">Agent-wide Relay settings shared by all game servers on this computer.</p></div></div><div class="sw-section"><div class="sw-toolbar"><div><h3 style="margin:0" data-gsc-i18n="Public VPS relay">Public VPS relay</h3><div class="tiny muted" data-gsc-i18n="One Relay connection for this Agent. Individual servers choose their public ports in Server → Network.">One Relay connection for this Agent. Individual servers choose their public ports in Server → Network.</div></div><div class="spacer"></div><span class="state ${stateClass}">${esc(stateText)}</span></div>${status.error?`<div class="callout">${esc(status.error)}</div>`:''}<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px"><div class="field"><label data-gsc-i18n="Relay URL">Relay URL</label><input id="gsRelayUrl" value="${esc(status.relayUrl||'')}" placeholder="http://100.x.y.z:5100"><div class="help" data-gsc-i18n="Use the VPS Tailscale address, not its public IP.">Use the VPS Tailscale address, not its public IP.</div></div><div class="field"><label data-gsc-i18n="Relay API token">Relay API token</label><input id="gsRelayToken" type="password" autocomplete="new-password" placeholder="${esc(tokenHint)}"><div class="help" data-gsc-i18n="The saved token is write-only and is never returned to the browser.">The saved token is write-only and is never returned to the browser.</div></div><div class="field"><label data-gsc-i18n="Target Tailscale IP">Target Tailscale IP</label><input id="gsRelayTarget" value="${esc(status.configuredTargetAddress||'')}" placeholder="Auto-detect${status.targetAddress?' · '+esc(status.targetAddress):''}"><div class="help" data-gsc-i18n="Normally leave blank. The Agent then auto-detects its own Tailscale IPv4 address.">Normally leave blank. The Agent then auto-detects its own Tailscale IPv4 address.</div></div><div class="field"><label data-gsc-i18n="VPS public address">VPS public address</label><input id="gsRelayPublicAddress" value="${esc(status.publicAddress||'')}" placeholder="203.0.113.10 or games.example.com"><div class="help" data-gsc-i18n="Display value only. Game forwarding still uses the Relay URL/Tailscale path.">Display value only. Game forwarding still uses the Relay URL/Tailscale path.</div></div></div><div class="sw-info"><div>Relay API</div><div>${esc(stateText)}</div><div data-gsc-i18n="Saved token">Saved token</div><div>${status.apiTokenConfigured?'Configured':'Not configured'}</div><div data-gsc-i18n="Resolved Agent target">Resolved Agent target</div><div class="mono">${esc(status.targetAddress||'not detected')}</div><div data-gsc-i18n="Traffic model">Traffic model</div><div data-gsc-i18n="Public VPS → DNAT → Tailscale → game server">Public VPS → DNAT → Tailscale → game server</div></div><div class="checkrow" style="margin-top:12px"><input id="gsRelayClearToken" type="checkbox"><label for="gsRelayClearToken" data-gsc-i18n="Clear the saved Relay API token on save">Clear the saved Relay API token on save</label></div><div class="sw-toolbar" style="margin-top:12px"><button class="btn" ${uiAction('renderGlobalSettings')} data-gsc-i18n="Test / refresh connection">Test / refresh connection</button><div class="spacer"></div><button class="btn primary" ${uiAction('saveGlobalRelaySettings')} data-gsc-i18n="Save Agent relay settings">Save Agent relay settings</button></div></div>`;
-    if(configured&&reachable){
+    if(configured&&reachable&&!(typeof isReadOnly==='function'&&isReadOnly())){
       const section=document.createElement('div');section.id='relaySecuritySettings';section.className='sw-section';root.append(section);
       await renderRelaySecurity(section);
     }
-  }catch(e){root.innerHTML=`<div class="callout">Agent settings failed: ${esc(e.message)}</div>`}
+  }catch(e){if(epoch===HOST_SWITCH_EPOCH&&root.isConnected)root.innerHTML=`<div class="callout">Agent settings failed: ${esc(e.message)}</div>`}
 }
 window.renderGlobalSettings=renderGlobalSettings;
 
@@ -208,10 +209,13 @@ window.saveGlobalRelaySettings=async function(){
 
 
 async function renderRelaySecurity(mount){
+  const epoch=HOST_SWITCH_EPOCH;
+  delete mount.dataset.relayEpoch;
   mount.innerHTML='<h3 data-gsc-i18n="Relay firewall security">Relay firewall security</h3><div class="muted" data-gsc-i18n="Loading…">Loading…</div>';
   try{
     const info=await api('/api/settings/public-relay/security');
-    if(!mount.isConnected)return;
+    if(!mount.isConnected||epoch!==HOST_SWITCH_EPOCH)return;
+    mount.dataset.relayEpoch=String(epoch);
     const s=info.settings||{},d=info.diagnostics||{};
     const routes=(items)=>items?.length?items.map(r=>`<div class="sw-row"><div class="grow"><b>${esc(r.serverId)}</b> · <span class="mono">${esc(r.targetAddress)}</span><div class="tiny">${(r.ports||[]).map(p=>esc(String(p.protocol)+' '+relayDisplayRange(p.publicPort,p.publicEndPort)+' → '+relayDisplayRange(p.targetPort,p.targetEndPort))).join(' · ')}</div></div></div>`).join(''):'<div class="muted">—</div>';
     mount.innerHTML=`<h3 data-gsc-i18n="Relay firewall security">Relay firewall security</h3>
@@ -224,9 +228,11 @@ async function renderRelaySecurity(mount){
       <h4 data-gsc-i18n="Active routes">Active routes</h4>${routes(info.activeRoutes)}
       <h4 data-gsc-i18n="Inactive routes (awaiting Agent)">Inactive routes (awaiting Agent)</h4>${routes(info.inactiveRoutes)}
       <div class="sw-toolbar"><button class="btn" ${uiAction('renderGlobalSettings')} data-gsc-i18n="Refresh">Refresh</button><div class="spacer"></div><button class="btn primary" ${uiAction('saveRelaySecurity')} data-gsc-i18n="Save Relay security">Save Relay security</button></div>`;
-  }catch(e){if(mount.isConnected)mount.innerHTML=`<h3 data-gsc-i18n="Relay firewall security">Relay firewall security</h3><div class="callout">${esc(e.message)}</div>`}
+  }catch(e){if(mount.isConnected&&epoch===HOST_SWITCH_EPOCH)mount.innerHTML=`<h3 data-gsc-i18n="Relay firewall security">Relay firewall security</h3><div class="callout">${esc(e.message)}</div>`}
 }
 window.saveRelaySecurity=async function(){
+  const epoch=HOST_SWITCH_EPOCH;
+  if($('#relaySecuritySettings')?.dataset.relayEpoch!==String(epoch)||(typeof isReadOnly==='function'&&isReadOnly()))return;
   const strictForwarding=!!$('#relayStrict')?.checked;
   const publicIpv4=$('#relayDestIp')?.value.trim()||null;
   const leaseSeconds=Number($('#relayLease')?.value);
@@ -238,8 +244,8 @@ window.saveRelaySecurity=async function(){
   }
   try{
     await api('/api/settings/public-relay/security',{method:'PUT',body:JSON.stringify({strictForwarding,publicIpv4,leaseSeconds})});
-    toast('Relay security saved.','ok');await renderGlobalSettings();
-  }catch(e){toast('Relay security save failed: '+e.message,'err')}
+    if(epoch===HOST_SWITCH_EPOCH){toast('Relay security saved.','ok');await renderGlobalSettings()}
+  }catch(e){if(epoch===HOST_SWITCH_EPOCH)toast('Relay security save failed: '+e.message,'err')}
 };
 
 /* Public VPS relay controls. The relay mirrors the manual DNAT + MASQUERADE + FORWARD setup

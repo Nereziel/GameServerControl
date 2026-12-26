@@ -58,7 +58,8 @@ def nft_table(public, tail, strict, dst, routes):
     if not strict:
         return '\n'.join(lines) + '\n'
     lines += [f'add table inet {TABLE}',
-              f'add chain inet {TABLE} forward {{ type filter hook forward priority -10; policy accept; }}']
+              f'add chain inet {TABLE} forward {{ type filter hook forward priority -10; policy accept; }}',
+              f'add rule inet {TABLE} forward iifname "{public}" oifname "{tail}" ip saddr 100.64.0.0/10 drop']
     for route in routes:
         target = address(route['targetAddress'])
         for p in route['ports']:
@@ -126,34 +127,34 @@ def backend(version):
     raise RuntimeError('Unknown iptables backend')
 
 
+def tool_backend(exe):
+    output = execute(exe, '--version')
+    return backend(output.stdout + output.stderr)
+
+
 def apply(data):
     ipt, save, public, tail, strict, dst = prepare(data)
     # Discover matching restore tool rather than accidentally updating the other backend.
-    ver = backend(execute(ipt, '--version').stdout)
-    if backend(execute(save, '--version').stdout) != ver:
+    ver = tool_backend(ipt)
+    if tool_backend(save) != ver:
         raise RuntimeError('iptables and iptables-save use different backends')
     restore = data.get('iptablesRestore') or ('iptables-nft-restore' if ver == 'nf_tables' else 'iptables-legacy-restore')
-    if backend(execute(restore, '--version').stdout) != ver:
+    if tool_backend(restore) != ver:
         raise RuntimeError('iptables and iptables-restore use different backends')
     snapshot = execute(save).stdout
     program = restore_program(data, snapshot)
     guard = nft_table(public, tail, strict, dst, data['routes'])
     # Preflight both parsers before touching live state.
     execute(restore, '--test', '--noflush', '-w', '5', data=program)
-    try:
-        existing = execute('nft', 'list', 'table', 'inet', TABLE, check=False).returncode == 0
-    except FileNotFoundError:
-        if strict:
-            raise
-        existing = False
-    if strict or existing:
-        execute('nft', '-c', '-f', '-', data=guard)
+    # Always preflight nft, including when disabling strict mode. Otherwise
+    # a missing nft executable or permission failure could leave a stale guard
+    # while falsely reporting that it had been disabled.
+    execute('nft', '-c', '-f', '-', data=guard)
     if strict:
         # Fail closed between table commits, even if a subsequent operation fails.
         execute('nft', '-f', '-', data=nft_table(public, tail, True, dst, []))
     execute(restore, '--noflush', '-w', '5', data=program)
-    if strict or existing:
-        execute('nft', '-f', '-', data=guard)
+    execute('nft', '-f', '-', data=guard)
 
 
 def conflict_warnings(snapshot, data):
@@ -204,7 +205,7 @@ def conflict_warnings(snapshot, data):
 
 def diagnostics(data):
     ipt, save, public, tail, strict, dst = prepare(data)
-    active = backend(execute(ipt, '--version').stdout)
+    active = tool_backend(ipt)
     snapshot = execute(save).stdout
     warnings = conflict_warnings(snapshot, data)
     policy = next((line.split()[1] for line in snapshot.splitlines() if line.startswith(':FORWARD ')), 'unknown')
@@ -220,7 +221,7 @@ def diagnostics(data):
         guard = p.returncode == 0 and 'hook forward' in p.stdout and p.stdout.count(' drop') >= 2
     except FileNotFoundError:
         guard = False
-        warnings.append('nftables is unavailable; strict forwarding requires nft.')
+        warnings.append('nftables is unavailable; security transactions require nft.')
     if strict and not guard:
         warnings.append('Strict forwarding guard is missing.')
     return {'backend': active, 'guardPresent': guard, 'forwardPolicy': policy, 'warnings': warnings}
