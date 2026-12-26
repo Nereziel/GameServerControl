@@ -95,7 +95,7 @@ jobs:
       - name: Validate PowerShell installers
         shell: pwsh
         run: |
-          foreach ($script in @('deploy/windows/install.ps1', 'deploy/cloudflare/install-tunnel-windows.ps1')) {
+          foreach ($script in @('deploy/windows/install.ps1', 'deploy/windows/bootstrap.ps1')) {
             $tokens = $null
             $parseErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$parseErrors) | Out-Null
@@ -184,20 +184,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
           npm run build
-          cat > /tmp/gsc-cloud-release-ci-secrets.json <<'JSON'
-          {
-            "AGENT_ORIGIN": "https://origin.invalid",
-            "AGENT_ADMIN_TOKEN": "ci-admin-agent-token",
-            "AGENT_READONLY_TOKEN": "ci-readonly-agent-token",
-            "ACCESS_ADMIN_EMAILS": "admin@example.invalid",
-            "ORIGIN_ACCESS_CLIENT_ID": "ci-client-id",
-            "ORIGIN_ACCESS_CLIENT_SECRET": "ci-client-secret",
-            "ACCESS_TEAM_DOMAIN": "https://ci.cloudflareaccess.com",
-            "ACCESS_POLICY_AUD": "ci-audience"
-          }
-          JSON
-          npx wrangler deploy --dry-run --secrets-file /tmp/gsc-cloud-release-ci-secrets.json --outdir ../../publish/Cloud-worker-release-check
-          rm -f /tmp/gsc-cloud-release-ci-secrets.json
+          npx wrangler deploy --dry-run --secrets-file test/fixtures/ci-worker-config.json --outdir ../../publish/Cloud-worker-release-check
 
   runtime:
     name: Release runtime integration tests
@@ -458,7 +445,6 @@ jobs:
         run: |
           cp deploy/windows/install.ps1                         GameServerControl-Install-Windows.ps1
           cp deploy/windows/bootstrap.ps1                       GameServerControl-Bootstrap-Windows.ps1
-          cp deploy/cloudflare/install-tunnel-windows.ps1       GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1
           cp deploy/linux/install-from-release.sh               GameServerControl-Install-Linux.sh
           cp deploy/relay/install-from-release.sh               GameServerControl-Install-Relay.sh
 
@@ -472,7 +458,6 @@ jobs:
             GameServerControl-Relay-linux.tar.gz \
             GameServerControl-Install-Windows.ps1 \
             GameServerControl-Bootstrap-Windows.ps1 \
-            GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1 \
             GameServerControl-Install-Linux.sh \
             GameServerControl-Install-Relay.sh \
             > SHA256SUMS
@@ -495,12 +480,11 @@ jobs:
             GameServerControl-Relay-linux.tar.gz
             GameServerControl-Install-Windows.ps1
             GameServerControl-Bootstrap-Windows.ps1
-            GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1
             GameServerControl-Install-Linux.sh
             GameServerControl-Install-Relay.sh
             SHA256SUMS
           body: |
-            GameServerControl uses a privileged Windows Agent for host control and per-server low-privilege Runner services for Windows BareMetal game processes. The optional Linux Relay exposes game ports from a public VPS through Tailscale to the game host. Optional Cloudflare remote management exposes the same Web UI through Cloudflare Access and Tunnel without opening the Agent port to the Internet.
+            GameServerControl uses a privileged Windows Agent for host control and per-server low-privilege Runner services for Windows BareMetal game processes. The optional Linux Relay exposes game ports from a public VPS through Tailscale to the game host. Optional Cloudflare remote management uses an Access-protected Worker, a D1 host registry, and a VPS HTTPS gateway over Tailscale, without opening the Agent port to the Internet.
             Releases bundle .NET 10 LTS; no preinstalled .NET runtime is required on supported target hosts.
 
             Install commands:
@@ -516,7 +500,8 @@ jobs:
                 sudo env GSC_VERSION=${{ needs.prepare.outputs.tag }} bash ./GameServerControl-Install-Linux.sh
                 sudo env GSC_VERSION=${{ needs.prepare.outputs.tag }} bash ./GameServerControl-Install-Relay.sh
 
-            The Cloudflare Tunnel Windows bootstrap is included as GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1. It requires a remotely-managed Cloudflare Tunnel token and keeps the Agent origin on loopback.
+
+            Cloudflare setup: https://github.com/Nereziel/GameServerControl/blob/main/docs/cloudflare-remote-management.md
 
             Release binaries are stamped with version ${{ needs.prepare.outputs.version }} from the release tag. SHA256SUMS binds every published package and installer to this release.
             The Relay installer detects the VPS public interface and Tailscale IPv4, enables IPv4 forwarding, reconciles its Tailscale-only UFW API rule, installs the systemd service, and prints the Tailscale API URL plus token to configure on the Agent.

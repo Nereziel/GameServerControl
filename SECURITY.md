@@ -13,7 +13,7 @@ http://127.0.0.1:5099
 For remote administration, prefer one of these patterns:
 
 1. **Tailscale/private LAN** — bind the Agent only to the required private interface.
-2. **Cloudflare Tunnel/Access or another authenticated reverse proxy** — keep the Agent on loopback/private networking and terminate public HTTPS/authentication at the proxy.
+2. **Cloudflare Access/Worker with the authenticated VPS HTTPS gateway over Tailscale, or another authenticated reverse proxy** — keep the Agent on private networking and terminate public HTTPS/authentication at the proxy. See [Cloudflare remote management](docs/cloudflare-remote-management.md).
 
 Do not directly expose port 5099 to the public Internet.
 

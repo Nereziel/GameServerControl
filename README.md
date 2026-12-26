@@ -33,7 +33,7 @@ Public Linux VPS Relay (optional)
    └─ DNAT + FORWARD + MASQUERADE through tailscale0
 ```
 
-The built-in web dashboard is served by the Agent itself. For remote/public access, keep the Agent private and place Cloudflare Access / Worker / Tunnel or another authenticated reverse proxy in front of it.
+The built-in web dashboard is served by the Agent itself. For remote/public access, keep the Agent private and use the Cloudflare Access/Worker with the VPS HTTPS gateway and Tailscale, or another authenticated reverse proxy.
 
 ## Supported hosts
 
@@ -286,7 +286,7 @@ kernel still handles game packets directly.
 
 ## Multiple physical computers (Multi-Agent)
 
-Each Windows/Linux Agent independently manages its own game servers and offers a local WebUI. The **Cloudflare Worker** hosts a central panel with an encrypted D1 computer registry and reaches each PC independently over HTTPS through a forwarding-only VPS Caddy proxy and Tailscale. If PC1 is off, the dashboard still manages PC2. No `cloudflared` or main coordinator PC is required for this Cloudflare mode. The VPS **GameServerControl.Relay** stays separate and handles public game TCP/UDP ports only.
+Each Windows/Linux Agent independently manages its own game servers and offers a local WebUI. The **Cloudflare Worker** hosts a central panel with an encrypted D1 computer registry and reaches each PC independently over HTTPS through a forwarding-only VPS Nginx or Caddy proxy and Tailscale. If PC1 is off, the dashboard still manages PC2. No `cloudflared` or main coordinator PC is required for this Cloudflare mode. The VPS **GameServerControl.Relay** stays separate and handles public game TCP/UDP ports only.
 
 The existing **local Agent WebUI** can also coordinate remote Agents using its own encrypted `managed-hosts.json` registry; that local-only view depends on the PC hosting that WebUI.
 
@@ -479,7 +479,7 @@ The optional Relay API is also bearer-token protected and is intended to be reac
 
 ### Cloudflare remote administration
 
-Cloudflare remote administration is optional. Local/LAN/Tailscale access continues to talk directly to the same Agent and keeps working independently of the Worker/Tunnel path.
+Cloudflare remote administration is optional. Local/private Tailscale access continues to talk directly to the Agent and works independently of Cloudflare.
 
 Recommended paths:
 
@@ -488,15 +488,15 @@ Local / Tailscale:
 Browser -> Agent Web UI -> Agent
 
 Remote:
-Browser -> Cloudflare Access -> GameServerControl Worker -> protected Tunnel origin -> Agent
+Browser -> Cloudflare Access -> Worker Web UI + encrypted D1 host registry
+        -> authenticated VPS HTTPS gateway (Nginx or Caddy) -> Tailscale -> selected Agent
 ```
 
-Use **two dedicated managed Agent tokens** for the Worker instead of reusing the bootstrap Admin token:
+Follow [Cloudflare remote management](docs/cloudflare-remote-management.md) for the current GitHub Actions Variables, Secrets, D1 database, Access application and gateway configuration. No separate Windows tunnel installer is required.
 
-- `cloud-admin` with role `Admin`
-- `cloud-readonly` with role `ReadOnly`
+Create two **dedicated managed Agent tokens per computer** (Admin and ReadOnly), rather than reusing the bootstrap Admin token. Register each computer and its two tokens in the Cloudflare panel; the Worker encrypts them in D1 and selects the credential for the particular computer and user's role.
 
-Configure the Agent so only those dedicated token IDs may attach a Cloudflare human identity to audit records:
+To include verified Cloudflare human identities in Agent audit records, configure the actual dedicated managed token IDs under `Agent:CloudGateway:TrustedTokenIds`, for example:
 
 ```json
 {
@@ -509,24 +509,11 @@ Configure the Agent so only those dedicated token IDs may attach a Cloudflare hu
 }
 ```
 
-Configure these Worker secrets/variables with your own values:
+`ACCESS_ADMIN_EMAILS` is a comma/semicolon/newline-separated list of verified Cloudflare Access email identities that should receive the Worker-side `Admin` role. Matching is case-insensitive. Other authenticated Access users are mapped to `ReadOnly`. If the list is empty, the Worker fails closed for writes.
 
-```text
-AGENT_ORIGIN
-AGENT_ADMIN_TOKEN
-AGENT_READONLY_TOKEN
-ORIGIN_ACCESS_CLIENT_ID
-ORIGIN_ACCESS_CLIENT_SECRET
-ACCESS_TEAM_DOMAIN
-ACCESS_POLICY_AUD
-ACCESS_ADMIN_EMAILS
-```
+The Worker validates the Access JWT, selects the registered Agent token that matches the role, strips browser-supplied authorization/gateway identity headers and sends the private gateway shared key. The VPS proxy validates that key, strips it before forwarding and restricts destinations to configured Tailscale addresses. ReadOnly users can read status and subscribe to logs; state-changing operations remain Admin-only. Each Agent repeats role enforcement.
 
-`ACCESS_ADMIN_EMAILS` is a comma/semicolon/newline-separated list of verified Cloudflare Access email identities that should receive the Worker-side `Admin` role. Matching is case-insensitive. Every other successfully authenticated Access user is mapped to `ReadOnly`. If `ACCESS_ADMIN_EMAILS` is empty, the gateway fails closed for writes: all Access users are ReadOnly.
-
-The Worker validates the Access JWT, selects the Agent token that matches the mapped role, strips browser-supplied authorization/gateway identity headers, and adds the protected-origin Access service credentials. ReadOnly users may perform GET requests and SignalR negotiation, then subscribe to live logs through the authenticated hub. Log-tail POST controls and other POST/PUT/PATCH/DELETE operations remain Admin-only. The Agent repeats role enforcement as defense in depth.
-
-Protect the human-facing panel hostname with Cloudflare Access. Protect the Tunnel origin hostname separately with an Access service-token policy used only by the Worker. Do not make the Agent origin publicly reachable without Access/Tunnel protection.
+Protect the human-facing panel hostname with Cloudflare Access, keep the separate VPS HTTPS gateway authenticated, and never expose Agent port 5099 to the Internet. The public game-port Relay remains separate from the administration gateway.
 
 Audit logs are written under the Agent audit directory (default `Logs/audit`) and retained for 90 days by default. The remote-user header is accepted only when the request is authenticated with an Agent token ID listed in `Agent:CloudGateway:TrustedTokenIds`; sending the same header with an ordinary token does not make it trusted cloud identity.
 

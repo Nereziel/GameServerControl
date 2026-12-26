@@ -64,7 +64,7 @@ jobs:
       - name: Validate PowerShell installers
         shell: pwsh
         run: |
-          foreach ($script in @('deploy/windows/install.ps1', 'deploy/cloudflare/install-tunnel-windows.ps1')) {
+          foreach ($script in @('deploy/windows/install.ps1', 'deploy/windows/bootstrap.ps1')) {
             $tokens = $null
             $parseErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$parseErrors) | Out-Null
@@ -267,20 +267,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
           npm run build
-          cat > /tmp/gsc-cloud-ci-secrets.json <<'JSON'
-          {
-            "AGENT_ORIGIN": "https://origin.invalid",
-            "AGENT_ADMIN_TOKEN": "ci-admin-agent-token",
-            "AGENT_READONLY_TOKEN": "ci-readonly-agent-token",
-            "ACCESS_ADMIN_EMAILS": "admin@example.invalid",
-            "ORIGIN_ACCESS_CLIENT_ID": "ci-client-id",
-            "ORIGIN_ACCESS_CLIENT_SECRET": "ci-client-secret",
-            "ACCESS_TEAM_DOMAIN": "https://ci.cloudflareaccess.com",
-            "ACCESS_POLICY_AUD": "ci-audience"
-          }
-          JSON
-          npx wrangler deploy --dry-run --secrets-file /tmp/gsc-cloud-ci-secrets.json --outdir ../../publish/Cloud-worker
-          rm -f /tmp/gsc-cloud-ci-secrets.json
+          npx wrangler deploy --dry-run --secrets-file test/fixtures/ci-worker-config.json --outdir ../../publish/Cloud-worker
 
       - name: Validate Valheim + Dragonwilds profile contracts
         run: dotnet run --project tools/GameServerControl.ProfileCheck -c Release

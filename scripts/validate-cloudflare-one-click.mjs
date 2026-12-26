@@ -47,3 +47,23 @@ const actualDeploy = source.indexOf('npx wrangler deploy --strict');
 assert.ok(lastStaleGuard >= 0 && actualDeploy > lastStaleGuard,
   'stale reruns must be rejected before the real deployment');
 console.log('Cloudflare one-click deployment contract OK.');
+
+// Both PR and release dry-runs must use the current gateway and D1 model,
+// not the old single-Agent/Tunnel credential names. All values in this file
+// are public, deliberately non-production fixtures.
+const config = JSON.parse(fs.readFileSync('src/GameServerControl.Cloud/wrangler.jsonc', 'utf8'));
+const fixture = JSON.parse(fs.readFileSync('src/GameServerControl.Cloud/test/fixtures/ci-worker-config.json', 'utf8'));
+assert.deepEqual(Object.keys(fixture).sort(), [...config.secrets.required, 'ACCESS_ADMIN_EMAILS'].sort(),
+  'CI fixture must match the current Worker runtime config');
+assert.ok(new URL(fixture.GATEWAY_ORIGIN).hostname.endsWith('.invalid'), 'CI gateway must be non-production');
+assert.equal(Buffer.from(fixture.HOSTS_ENCRYPTION_KEY, 'base64').length, 32, 'CI key must match runtime requirements');
+assert.ok(fixture.GATEWAY_SHARED_KEY.length >= 32, 'CI gateway authentication key must match runtime requirements');
+for (const name of ['build.yml', 'release.yml']) {
+  const workflow = fs.readFileSync('.github/workflows/' + name, 'utf8');
+  assert.match(workflow, /wrangler deploy --dry-run --secrets-file test\/fixtures\/ci-worker-config\.json/,
+    name + ' must use the current shared dry-run fixture');
+  assert.doesNotMatch(workflow, /AGENT_ORIGIN|AGENT_(?:ADMIN|READONLY)_TOKEN|ORIGIN_ACCESS_CLIENT_(?:ID|SECRET)|install-tunnel-windows\.ps1/,
+    name + ' must not retain old Tunnel CI config');
+}
+assert.ok(!fs.existsSync('deploy/cloudflare/install-tunnel-windows.ps1'), 'Retired installer must not remain in distribution source');
+console.log('Cloudflare CI gateway config and retired installer contract OK.');

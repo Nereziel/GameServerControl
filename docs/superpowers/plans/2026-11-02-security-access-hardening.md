@@ -1,5 +1,7 @@
 # Security and Access Hardening Implementation Plan
 
+> Historical design record. The original Cloudflare single-Agent/protected-origin deployment described below has been superseded by the [current multi-Agent VPS gateway architecture](../../cloudflare-remote-management.md). Do not use the historical Cloudflare credentials or deployment steps for new installations.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Harden local and Cloudflare administration with role-preserving cloud proxying, hashed managed tokens, auditable identities and explicit ReadOnly UX.
