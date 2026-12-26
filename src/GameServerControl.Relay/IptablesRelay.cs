@@ -159,11 +159,11 @@ public sealed class IptablesRelay
     }
 
 
-    public async Task<JsonElement> SecurityDiagnosticsAsync(CancellationToken ct)
+    public async Task<JsonElement> SecurityDiagnosticsAsync(RelayRouteDefinition[] routes, CancellationToken ct)
     {
         try
         {
-            var json = await SecurityToolAsync("diagnostics", [], ct);
+            var json = await SecurityToolAsync("diagnostics", routes, ct);
             using var doc = JsonDocument.Parse(json);
             return doc.RootElement.Clone();
         }

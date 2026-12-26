@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -134,7 +135,23 @@ with tempfile.TemporaryDirectory() as tmp, peer('public0', 'client0', DEST+'/24'
     run('iptables', '-N', 'UNRELATED_TEST')
     run('iptables', '-A', 'UNRELATED_TEST', '-j', 'RETURN')
     env = {k:v for k,v in os.environ.items() if not k.startswith(('ASPNETCORE_', 'Kestrel__', 'Relay__'))}
-    env.update(Relay__Bind='http://127.0.0.1:15101', Relay__ApiToken=TOKEN,
+    backend='nft' if '(nf_tables)' in run('iptables','--version') else 'legacy'
+    real_restore=shutil.which(f'iptables-{backend}-restore')
+    assert real_restore
+    restore=Path(tmp)/'restore'
+    restore.write_text(f"""#!/usr/bin/env python3
+import subprocess,sys
+real={real_restore!r}
+if '--version' in sys.argv:
+    sys.exit(subprocess.call([real,*sys.argv[1:]]))
+data=sys.stdin.read()
+if '--test' not in sys.argv and '--to-destination 100.64.10.2:9999' in data:
+    print('injected transaction failure',file=sys.stderr)
+    sys.exit(1)
+sys.exit(subprocess.run([real,*sys.argv[1:]],input=data,text=True).returncode)
+""")
+    restore.chmod(0o700)
+    env.update(Relay__IptablesRestorePath=str(restore), Relay__Bind='http://127.0.0.1:15101', Relay__ApiToken=TOKEN,
                Relay__StatePath=str(Path(tmp)/'routes.json'), Relay__PublicInterface='public0',
                Relay__TailscaleInterface='tailscale0')
     with process([*game, 'python3', '-c', server_code]):
@@ -166,6 +183,18 @@ with tempfile.TemporaryDirectory() as tmp, peer('public0', 'client0', DEST+'/24'
                     # Invalid transaction must not damage the active rules.
                     api('PUT','/api/routes/other',dict(ROUTE,serverId='other'),expected=400)
                     packet(client,DEST,7777,'tcp',True)
+                    # Failure after deny guard installation must restore previous rules.
+                    failed=dict(ROUTE,ports=[dict(ROUTE['ports'][0],targetPort=9999)])
+                    api('PUT','/api/routes/world',failed,expected=502)
+                    assert api('GET','/api/routes/world')['ports'][0]['targetPort']==8888
+                    packet(client,DEST,7777,'udp',True)
+                    packet(client,DEST,7777,'tcp',True)
+                    external=['-p','tcp','-d',DEST,'--dport','7777','-j','DNAT','--to-destination',TARGET+':9999']
+                    run('iptables','-t','nat','-A','PREROUTING',*external)
+                    try:
+                        assert any('Potential public-port conflict' in w for w in api('GET','/api/security')['diagnostics']['warnings'])
+                    finally:
+                        run('iptables','-t','nat','-D','PREROUTING',*external)
                     api('DELETE','/api/routes/world',expected=204)
                     packet(client,DEST,7777,'udp',False)
                     api('PUT','/api/routes/world',ROUTE)

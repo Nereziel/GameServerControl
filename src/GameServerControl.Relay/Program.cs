@@ -152,7 +152,7 @@ app.MapGet("/api/security", async (RelayStateStore store, RelaySecurityState sec
         var active = security.Active(all);
         return Results.Ok(new { settings = security.Settings, transactional = security.Configured,
             activeRoutes = active, inactiveRoutes = all.Where(r => !active.Contains(r)),
-            diagnostics = await iptables.SecurityDiagnosticsAsync(ct) });
+            diagnostics = await iptables.SecurityDiagnosticsAsync(active, ct) });
     }
     finally { mutationGate.Release(); }
 });

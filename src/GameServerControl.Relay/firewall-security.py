@@ -5,6 +5,7 @@ Only GameServerControl chains/table are managed; never change global policy.
 import ipaddress
 import json
 import re
+import shlex
 import subprocess
 import sys
 
@@ -155,10 +156,58 @@ def apply(data):
         execute('nft', '-f', '-', data=guard)
 
 
+def conflict_warnings(snapshot, data):
+    """Conservative warning for external DNAT/REDIRECT rules overlapping a desired public port.
+    Never attempt to remove foreign rules; conditions/chain reachability may be complex.
+    """
+    _, _, public, _, strict, dst = prepare(data)
+    desired = [(p['protocol'].lower(), int(p['publicPort']), int(p.get('publicEndPort') or p['publicPort']))
+               for route in data['routes'] for p in route['ports']]
+    result = []
+    for line in snapshot.splitlines():
+        if not line.startswith('-A '):
+            continue
+        args = shlex.split(line)
+        chain = args[1]
+        if chain == DNAT:
+            continue
+        def value(*keys):
+            return next((args[i+1] for i,a in enumerate(args[:-1]) if a in keys), None)
+        if value('-j','--jump') not in ('DNAT','REDIRECT'):
+            continue
+        incoming = value('-i','--in-interface')
+        if incoming and not incoming.endswith('+') and incoming != public and '!' not in args:
+            continue
+        dest = value('-d','--destination')
+        if dst and dest and '!' not in args:
+            try:
+                if ipaddress.IPv4Address(dst) not in ipaddress.IPv4Network(dest, strict=False):
+                    continue
+            except ValueError:
+                pass
+        proto = value('-p','--protocol')
+        ports = value('--dport','--destination-port','--dports','--destination-ports')
+        ranges = [(1,65535)]
+        if ports and '!' not in args:
+            try:
+                ranges = [(int(x.split(':')[0] or 1),int(x.split(':')[-1] or 65535)) for x in ports.split(',')]
+            except ValueError:
+                ranges = [(1,65535)]
+        if any((proto in (None,'all',p) or '!' in args) and any(lo<=b and a<=hi for a,b in ranges)
+               for p,lo,hi in desired):
+            result.append(f'Potential public-port conflict with external NAT rule in {chain}.')
+    if not strict and any(line.startswith('-A FORWARD ') and (' -j ACCEPT' in line or ' -j ts-forward' in line)
+                          for line in snapshot.splitlines()):
+        result.append('FORWARD contains external accept rules; only strict mode independently enforces the Relay allowlist.')
+    return list(dict.fromkeys(result))
+
+
 def diagnostics(data):
     ipt, save, public, tail, strict, dst = prepare(data)
     active = backend(execute(ipt, '--version').stdout)
-    warnings = []
+    snapshot = execute(save).stdout
+    warnings = conflict_warnings(snapshot, data)
+    policy = next((line.split()[1] for line in snapshot.splitlines() if line.startswith(':FORWARD ')), 'unknown')
     other = 'iptables-legacy-save' if active == 'nf_tables' else 'iptables-nft-save'
     try:
         p = execute(other, check=False)
@@ -168,13 +217,13 @@ def diagnostics(data):
         pass
     try:
         p = execute('nft', 'list', 'table', 'inet', TABLE, check=False)
-        guard = p.returncode == 0
+        guard = p.returncode == 0 and 'hook forward' in p.stdout and p.stdout.count(' drop') >= 2
     except FileNotFoundError:
         guard = False
         warnings.append('nftables is unavailable; strict forwarding requires nft.')
     if strict and not guard:
         warnings.append('Strict forwarding guard is missing.')
-    return {'backend': active, 'guardPresent': guard, 'warnings': warnings}
+    return {'backend': active, 'guardPresent': guard, 'forwardPolicy': policy, 'warnings': warnings}
 
 
 if __name__ == '__main__':

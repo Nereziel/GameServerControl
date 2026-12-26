@@ -288,7 +288,7 @@ async fn get_security(State(app): State<App>) -> Response {
         let engine = guard;
         let active = engine.active(&engine.routes);
         let inactive: Routes = engine.routes.iter().filter(|r| !active.contains(r)).cloned().collect();
-        let diagnostics = engine.firewall.security_tool("diagnostics", &[]).unwrap_or_else(|e|
+        let diagnostics = engine.firewall.security_tool("diagnostics", &active).unwrap_or_else(|e|
             json!({"backend":"unknown","guardPresent":false,"warnings":[e]}));
         Json(json!({"settings": engine.firewall.security.clone().unwrap_or_default(),
             "transactional": engine.firewall.security.is_some(), "activeRoutes": active,

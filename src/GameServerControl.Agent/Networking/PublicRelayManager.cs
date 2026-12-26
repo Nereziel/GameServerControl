@@ -438,14 +438,13 @@ public sealed class PublicRelayManager
 
         var target = ResolveTargetAddress(global.TargetAddress);
         var route = BuildRoute(def, settings, target);
-        var desiredHash = JsonSerializer.Serialize(route, JsonOptions);
         // Periodic idempotent PUT also renews a VPS lease and recovers routes
         // after a Relay restart. Older Relay versions accept the same request.
 
         using var put = await SendAsync(HttpMethod.Put, $"/api/routes/{Uri.EscapeDataString(RelayRouteId(def.Id))}", route, global, ct);
         if (!put.IsSuccessStatusCode)
             throw new InvalidOperationException(await ResponseErrorAsync(put, ct));
-        _lastApplied[def.Id] = desiredHash;
+        _lastApplied[def.Id] = "on";
     }
 
     private string RelayRouteId(string gameServerId)
