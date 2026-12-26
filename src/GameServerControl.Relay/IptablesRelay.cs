@@ -1,7 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using GameServerControl.Shared;
 
 namespace GameServerControl.Relay;
@@ -15,6 +13,7 @@ public sealed class IptablesRelay
     private readonly string _iptables;
     private readonly string _iptablesSave;
     private string? _verifiedRulesetFingerprint;
+    private RelayRouteDefinition[]? _verifiedRoutes;
     private bool _backendChecked;
     private bool _backendMatches;
     private readonly string _publicInterface;
@@ -41,65 +40,69 @@ public sealed class IptablesRelay
     public string PublicInterface => _publicInterface;
     public string TailscaleInterface => _tailscaleInterface;
 
+    private static RelayRouteDefinition[] OrderedRoutes(IEnumerable<RelayRouteDefinition> definitions) =>
+        definitions.OrderBy(r => r.ServerId, StringComparer.OrdinalIgnoreCase).ToArray();
+
     public async Task RebuildAsync(IEnumerable<RelayRouteDefinition> definitions, CancellationToken ct = default)
     {
-        var routes = definitions.ToArray();
+        var routes = OrderedRoutes(definitions);
         Validate(routes);
         await _gate.WaitAsync(ct);
         try
         {
-            // Any route mutation invalidates the previously verified ruleset.
-            _verifiedRulesetFingerprint = null;
-            var forwardAnchor = await EnsureInfrastructureAsync(ct);
-            await RunAsync(new[] { "-t", "nat", "-F", DnatChain }, true, ct);
-            await RunAsync(new[] { "-t", "nat", "-F", SnatChain }, true, ct);
-            await RunAsync(new[] { "-F", ForwardChain }, true, ct);
-
-            foreach (var rule in BuildRules(routes))
-                await AppendRuleAsync(rule, ct);
-
+            var anchor = await ApplyRulesAsync(routes, ct);
             _logger.LogInformation("Applied {Count} public relay route sets using {PublicInterface} -> {TailscaleInterface} (forward anchor {Anchor})",
-                routes.Length, _publicInterface, _tailscaleInterface, forwardAnchor);
+                routes.Length, _publicInterface, _tailscaleInterface, anchor);
         }
-        finally
-        {
-            _gate.Release();
-        }
+        finally { _gate.Release(); }
     }
 
     public async Task EnsureAsync(IEnumerable<RelayRouteDefinition> definitions, CancellationToken ct = default)
     {
-        var routes = definitions.ToArray();
-        Validate(routes);
+        var routes = OrderedRoutes(definitions);
         await _gate.WaitAsync(ct);
         try
         {
-            // Comparing one ruleset snapshot is cheaper than invoking iptables
-            // once per managed rule every 30 seconds. Any change, including UFW
-            // reloads, falls back to full verification and repair.
-            if (_verifiedRulesetFingerprint is not null)
+            // The snapshot is valid only for the exact desired route set.
+            // If persistence failed after applying changes, the next check
+            // must restore the persisted routes instead of accepting the new
+            // firewall as healthy.
+            if (_verifiedRulesetFingerprint is not null && _verifiedRoutes is not null &&
+                RelayRouteEquality.Same(_verifiedRoutes, routes))
             {
                 var current = await CaptureRulesetFingerprintAsync(ct);
                 if (current is not null && current == _verifiedRulesetFingerprint) return;
             }
 
-            _verifiedRulesetFingerprint = null;
-            await EnsureInfrastructureAsync(ct);
-            // Rebuild our own chains on drift: appending missing rules alone
-            // cannot remove obsolete DNAT rules left by an interrupted mutation.
-            await RunAsync(new[] { "-t", "nat", "-F", DnatChain }, true, ct);
-            await RunAsync(new[] { "-t", "nat", "-F", SnatChain }, true, ct);
-            await RunAsync(new[] { "-F", ForwardChain }, true, ct);
-            foreach (var rule in BuildRules(routes))
-                await AppendRuleAsync(rule, ct);
+            Validate(routes);
+            await ApplyRulesAsync(routes, ct);
+        }
+        finally { _gate.Release(); }
+    }
 
-            // If iptables-save is unavailable, keep the original full check path.
-            _verifiedRulesetFingerprint = await CaptureRulesetFingerprintAsync(ct);
-        }
-        finally
+    private async Task<string> ApplyRulesAsync(RelayRouteDefinition[] routes, CancellationToken ct)
+    {
+        _verifiedRulesetFingerprint = null;
+        _verifiedRoutes = null;
+        var anchor = await EnsureInfrastructureAsync(ct);
+        // Rebuild our own chains on drift to remove obsolete DNAT rules
+        // left by an interrupted mutation.
+        await RunAsync(new[] { "-t", "nat", "-F", DnatChain }, true, ct);
+        await RunAsync(new[] { "-t", "nat", "-F", SnatChain }, true, ct);
+        await RunAsync(new[] { "-F", ForwardChain }, true, ct);
+        foreach (var rule in BuildRules(routes))
+            await AppendRuleAsync(rule, ct);
+
+        // Establish the baseline after a successful explicit rebuild, rather
+        // than rebuilding again at the next 30-second tick.
+        var fingerprint = await CaptureRulesetFingerprintAsync(ct);
+        if (fingerprint is not null)
         {
-            _gate.Release();
+            // Do not share mutable Ports arrays with callers.
+            _verifiedRoutes = routes.Select(r => r with { Ports = r.Ports.ToArray() }).ToArray();
+            _verifiedRulesetFingerprint = fingerprint;
         }
+        return anchor;
     }
 
     private async Task<string?> CaptureRulesetFingerprintAsync(CancellationToken ct)
@@ -123,14 +126,7 @@ public sealed class IptablesRelay
 
             var result = await RunToolAsync(_iptablesSave, Array.Empty<string>(), false, ct);
             if (result.ExitCode != 0) return null;
-            // iptables-save adds timestamp comments which change every run.
-            // Counters are omitted by default; keep every actual rule and chain.
-            var stable = string.Join("\n", result.Output.Split('\n', StringSplitOptions.TrimEntries)
-                .Where(line => line.Length != 0 && !line.StartsWith('#')));
-            if (!stable.Contains("*nat", StringComparison.Ordinal) ||
-                !stable.Contains("*filter", StringComparison.Ordinal))
-                return null; // Never trust an incomplete snapshot.
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(stable)));
+            return RelayRulesetFingerprint.Compute(result.Output);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException
                                    or InvalidOperationException)
@@ -167,8 +163,11 @@ public sealed class IptablesRelay
             if (!_allowNonTailscaleTargets && !IsTailscaleAddress(target))
                 throw new ArgumentException($"Relay target {route.TargetAddress} is outside Tailscale CGNAT range 100.64.0.0/10.");
 
+            if (route.Ports is null) throw new ArgumentException("Relay ports are required.");
             foreach (var port in route.Ports)
             {
+                if (port.Protocol is not (NetworkProtocol.Tcp or NetworkProtocol.Udp))
+                    throw new ArgumentException($"Unsupported relay protocol for {route.ServerId}/{port.Name}.");
                 ValidateRange(port.PublicPort, port.PublicEndPort, "public", route.ServerId, port.Name);
                 ValidateRange(port.TargetPort, port.TargetEndPort, "target", route.ServerId, port.Name);
                 var publicWidth = (port.PublicEndPort ?? port.PublicPort) - port.PublicPort;
@@ -178,14 +177,17 @@ public sealed class IptablesRelay
             }
         }
 
-        var flattened = routes.SelectMany(r => r.Ports.Select(p => (r.ServerId, Port: p))).ToArray();
-        for (var i = 0; i < flattened.Length; i++)
-        for (var j = i + 1; j < flattened.Length; j++)
+        // A sorted sweep detects overlapping ranges in O(n log n), not
+        // O(n²). TCP and UDP have independent public port spaces.
+        var flattened = routes.SelectMany(r => r.Ports.Select(p => (r.ServerId, Port: p)))
+            .OrderBy(x => x.Port.Protocol).ThenBy(x => x.Port.PublicPort);
+        (string ServerId, RelayRoutePort Port)? previous = null;
+        foreach (var current in flattened)
         {
-            var a = flattened[i];
-            var b = flattened[j];
-            if (a.Port.Protocol != b.Port.Protocol || !RangesOverlap(a.Port.PublicPort, a.Port.PublicEndPort, b.Port.PublicPort, b.Port.PublicEndPort)) continue;
-            throw new ArgumentException($"Public relay port conflict: {a.ServerId}/{a.Port.Name} overlaps {b.ServerId}/{b.Port.Name}.");
+            if (previous is { } p && p.Port.Protocol == current.Port.Protocol &&
+                current.Port.PublicPort <= (p.Port.PublicEndPort ?? p.Port.PublicPort))
+                throw new ArgumentException($"Public relay port conflict: {p.ServerId}/{p.Port.Name} overlaps {current.ServerId}/{current.Port.Name}.");
+            previous = current;
         }
     }
 
@@ -194,13 +196,6 @@ public sealed class IptablesRelay
         var end = endRaw ?? start;
         if (start is < 1 or > 65535 || end is < 1 or > 65535 || end < start)
             throw new ArgumentException($"Invalid {kind} port range for {serverId}/{name}: {start}-{end}.");
-    }
-
-    private static bool RangesOverlap(int aStart, int? aEndRaw, int bStart, int? bEndRaw)
-    {
-        var aEnd = aEndRaw ?? aStart;
-        var bEnd = bEndRaw ?? bStart;
-        return aStart <= bEnd && bStart <= aEnd;
     }
 
     private static bool IsTailscaleAddress(IPAddress address)
@@ -214,7 +209,7 @@ public sealed class IptablesRelay
         yield return new Rule(null, ForwardChain,
             new[] { "-i", _tailscaleInterface, "-o", _publicInterface, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT" });
 
-        foreach (var route in routes.OrderBy(r => r.ServerId, StringComparer.OrdinalIgnoreCase))
+        foreach (var route in routes)
         foreach (var port in route.Ports.OrderBy(p => p.Protocol).ThenBy(p => p.PublicPort))
         {
             var protocol = port.Protocol == NetworkProtocol.Tcp ? "tcp" : "udp";
@@ -286,13 +281,6 @@ public sealed class IptablesRelay
     {
         var args = RuleCommand(rule, "-A");
         await RunAsync(args, true, ct);
-    }
-
-    private async Task EnsureRuleAsync(Rule rule, CancellationToken ct)
-    {
-        var check = RuleCommand(rule, "-C");
-        if (await CheckAsync(check, ct)) return;
-        await RunAsync(RuleCommand(rule, "-A"), true, ct);
     }
 
     private static List<string> RuleCommand(Rule rule, string action)

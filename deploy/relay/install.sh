@@ -77,10 +77,12 @@ fi
 # Capture the previous Relay API endpoint before replacing the env file. This lets
 # the installer remove only its own stale UFW rule when the Tailscale endpoint moves.
 PREVIOUS_RELAY_BIND=""
+PREVIOUS_RELAY_IMPLEMENTATION=""
 PREVIOUS_TAILSCALE_INTERFACE=""
 PREVIOUS_TAILSCALE_IP=""
 PREVIOUS_API_PORT=""
 if [[ -f "$ENV_FILE" ]]; then
+  PREVIOUS_RELAY_IMPLEMENTATION="$(sed -n 's/^Relay__Implementation=//p' "$ENV_FILE" | head -n1)"
   PREVIOUS_RELAY_BIND="$(sed -n 's/^Relay__Bind=//p' "$ENV_FILE" | head -n1)"
   PREVIOUS_TAILSCALE_INTERFACE="$(sed -n 's/^Relay__TailscaleInterface=//p' "$ENV_FILE" | head -n1)"
   if [[ "$PREVIOUS_RELAY_BIND" =~ ^https?://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)$ ]]; then
@@ -116,6 +118,11 @@ chmod +x "$INSTALL_DIR/GameServerControl.Relay"
 chown -R root:root "$INSTALL_DIR"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR"
 
+case "$PREVIOUS_RELAY_IMPLEMENTATION" in
+  auto|native|dotnet|"") ;;
+  *) PREVIOUS_RELAY_IMPLEMENTATION=auto ;;
+esac
+
 cat >"$ENV_FILE" <<EOF
 Relay__Bind=http://${TAILSCALE_IP}:${API_PORT}
 Relay__ApiToken=${RELAY_TOKEN}
@@ -123,6 +130,7 @@ Relay__PublicInterface=${PUBLIC_INTERFACE}
 Relay__TailscaleInterface=${TAILSCALE_INTERFACE}
 Relay__StatePath=${STATE_DIR}/routes.json
 Relay__IptablesPath=$(command -v iptables)
+Relay__Implementation=${PREVIOUS_RELAY_IMPLEMENTATION:-auto}
 EOF
 chmod 600 "$ENV_FILE"
 

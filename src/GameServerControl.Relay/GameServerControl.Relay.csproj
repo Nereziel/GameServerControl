@@ -4,9 +4,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <!-- Relay is a low-throughput control API; the kernel handles game traffic.
+         Avoid per-core server GC heaps on small VPS hosts. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
     <RootNamespace>GameServerControl.Relay</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="3" />
     <ProjectReference Include="..\GameServerControl.Shared\GameServerControl.Shared.csproj" />
   </ItemGroup>
 </Project>

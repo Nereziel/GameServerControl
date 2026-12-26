@@ -35,6 +35,11 @@ requireToken('dotnet run --project tools/GameServerControl.ProfileCheck -c Relea
 requireToken('npm test', 'Release gate must run Cloudflare Worker tests');
 requireToken('npm run build', 'Release gate must build the Cloudflare Worker/Web UI bundle');
 requireToken('wrangler deploy --dry-run', 'Release gate must dry-run the Cloudflare Worker deployment');
+requireToken('cargo test --locked', 'Release gate must test the native Relay');
+requireToken('cargo build --release --locked --target x86_64-unknown-linux-musl', 'Release must build the locked static native Relay');
+requireToken('scripts/package-native-relay.sh publish/Relay-linux', 'Release must package native Relay and .NET fallback');
+requireToken('scripts/test-native-relay-netfilter.py', 'Release must test actual firewall reconciliation and package startup');
+
 
 const buildWindows = workflow.indexOf('\n  build-windows:');
 const buildLinux = workflow.indexOf('\n  build-linux:');

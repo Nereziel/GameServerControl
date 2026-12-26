@@ -258,12 +258,31 @@ Relay game traffic stays in the Linux kernel's netfilter datapath; the .NET
 service manages configuration and health only. Every 30 seconds the Relay
 compares a single `iptables-save` ruleset snapshot with its last verified
 snapshot instead of spawning separate `iptables -C` checks for every rule.
+Packet/byte counters on chain declarations and timestamp comments are ignored;
+rule order, policies, and actual rules remain part of the comparison. A route
+rebuild establishes a new baseline immediately, and repeated identical PUTs
+verify drift without rewriting the state file or flushing chains.
 If the ruleset changes (including after UFW reload), it runs the original
 full checks to restore missing managed rules. Route updates still apply
 immediately. If `iptables-save` is absent or uses a different backend
 (`legacy` vs `nf_tables`), the Relay falls back to the original full
 checks. An alternative binary can be configured with
 `Relay:IptablesSavePath`.
+
+For standard installer-configured Tailnet HTTP, the Linux Relay package uses
+a statically linked Rust control-plane executable. The existing service path,
+API token, state file and managed netfilter chains stay unchanged. The package
+also contains the optimized .NET implementation (workstation GC, moderate
+memory conservation and one Kestrel I/O queue). Custom ASP.NET/Kestrel/TLS
+hosting keeps using .NET automatically. Set `Relay__Implementation=dotnet`
+in `/etc/gameservercontrol-relay.env` and restart the service to explicitly opt
+out; `auto` is the default and is preserved on installer upgrades.
+
+See [native Relay](src/GameServerControl.Relay.Native/README.md) for profiling
+and compatibility details. CI measures both implementations with identical
+control API traffic and fake firewall commands, and exercises the packaged
+Relay against actual iptables in an isolated network namespace. The Linux
+kernel still handles game packets directly.
 
 ## Multiple physical computers (Multi-Agent)
 
