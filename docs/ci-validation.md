@@ -8,7 +8,7 @@ and Linux checks on every pull request and push to main/master.
   profile contracts, installer syntax/integrity/ACL checks, and a self-contained
   Agent startup smoke test.
 - Full package validation additionally exercises the native service upgrade
-  from v1.2.1, the 120-second stability soak, complete Windows/Linux installers,
+  from v1.2.4, the 120-second stability soak, complete Windows/Linux installers,
   and failure recovery/rollback. This runs for packaging, service, security,
   workflow and build/dependency input changes (see scripts/ci-full-checks.mjs),
   scheduled builds (daily at 02:23 UTC), and manual Build runs.

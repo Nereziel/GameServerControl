@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
     [Parameter(Mandatory = $true)][string]$ExpectedVersion,
-    [switch]$UpgradeFromV121,
+    [switch]$UpgradeFromPublished,
     [switch]$AsService,
     [ValidateRange(0, 14400)][int]$SoakSeconds = 0
 )
@@ -13,7 +13,7 @@ Set-StrictMode -Version Latest
 $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
 # Service creation is only for the disposable GitHub-hosted CI VM. Never
 # install, stop or remove a real user's Agent as part of this test.
-if ($AsService -and (-not $UpgradeFromV121 -or $env:GITHUB_ACTIONS -ne 'true' -or
+if ($AsService -and (-not $UpgradeFromPublished -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
     throw 'Native service rehearsal is restricted to a GitHub-hosted CI upgrade test.'
 }
@@ -31,7 +31,7 @@ $serviceCreated = $false
 $userCreated = $false
 $unitPath = "/etc/systemd/system/$unitName"
 $process = $null
-$baselineVersion = if ($UpgradeFromV121) { '1.2.1' } else { $ExpectedVersion }
+$baselineVersion = if ($UpgradeFromPublished) { '1.2.4' } else { $ExpectedVersion }
 $http = [Net.Http.HttpClient]::new()
 $http.Timeout = [TimeSpan]::FromSeconds(3)
 $executable = if ($IsWindows) { 'GameServerControl.Agent.exe' } else { 'GameServerControl.Agent' }
@@ -40,18 +40,18 @@ $healthToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerat
 $managed = $null
 
 function Get-PublishedBaseline {
-    # Pin both the tag and the digest from the published v1.2.1 assets.
+    # Pin both the tag and the digest from the published v1.2.4 assets.
     # Do not execute an unverified mutable latest-release download.
     $name = if ($IsWindows) { 'GameServerControl-Agent-windows.zip' } else { 'GameServerControl-Agent-linux.tar.gz' }
     $digest = if ($IsWindows) {
-        'c77837886f3b32ef21a66587d7b32320d9516546267b23e819528d9f10489e5f'
+        '39aee8b527396b9995d04deb86c2513ab1e95490c914c7162ade593fdbb6abd1'
     } else {
-        '56218d99d9ed0724aa41d7643379c9918e78efb2d26897f469d7b2e264aa06a2'
+        'd3ddde49ab3b91c606b1b4f2e85489bddb236f27c1f7908cb48c0d65d7313880'
     }
     $archive = Join-Path $scratch $name
-    Invoke-WebRequest -Uri "https://github.com/Nereziel/GameServerControl/releases/download/v1.2.1/$name" -OutFile $archive -TimeoutSec 180
+    Invoke-WebRequest -Uri "https://github.com/Nereziel/GameServerControl/releases/download/v$baselineVersion/$name" -OutFile $archive -TimeoutSec 180
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) {
-        throw 'Published v1.2.1 package SHA-256 mismatch.'
+        throw 'Published v1.2.4 package SHA-256 mismatch.'
     }
     $destination = Join-Path $scratch 'published-baseline'
     New-Item -ItemType Directory -Path $destination | Out-Null
@@ -59,9 +59,9 @@ function Get-PublishedBaseline {
         Expand-Archive -LiteralPath $archive -DestinationPath $destination
     } else {
         & tar -xzf $archive -C $destination
-        if ($LASTEXITCODE -ne 0) { throw 'Could not extract published v1.2.1 package.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract published v1.2.4 package.' }
     }
-    Write-Host 'Verified official v1.2.1 package digest.'
+    Write-Host 'Verified official v1.2.4 package digest.'
     return $destination
 }
 
@@ -278,9 +278,8 @@ function Start-Agent([string]$Directory, [string]$Phase, [string]$Version = $Exp
         RedirectStandardError = (Join-Path $scratch "$Phase.stderr")
     }
     if ($Baseline) {
-        # v1.2.1 predates the fix for configuration watchers replacing decrypted
-        # bootstrap secrets. Use its supported restart-only host setting to
-        # establish a working previous installation, without modifying its binaries.
+        # Use restart-only configuration loading for the published baseline,
+        # matching the disposable service fixture without modifying its binaries.
         $launch.ArgumentList = @('--hostBuilder:reloadConfigOnChange=false')
     }
     $script:process = Start-Process @launch
@@ -343,7 +342,7 @@ function Copy-UpgradeState {
 
 try {
     New-Item -ItemType Directory -Path $scratch | Out-Null
-    if ($UpgradeFromV121) {
+    if ($UpgradeFromPublished) {
         $baseline = Get-PublishedBaseline
         Copy-Payload $original $baseline
     } else {
@@ -370,7 +369,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $original 'servers.json'), '{"Servers":[]}')
 
     if ($AsService) { Initialize-ServiceFixture }
-    Start-Agent $original 'clean' -Version $baselineVersion -Baseline:$UpgradeFromV121
+    Start-Agent $original 'clean' -Version $baselineVersion -Baseline:$UpgradeFromPublished
     Verify-Access
     $created = Invoke-Probe '/api/tokens' $bootstrap 'POST' '{"id":"package-smoke","name":"Package smoke","role":"Admin"}'
     Assert-Status $created 200 'Create managed Admin'
@@ -451,7 +450,7 @@ try {
 
     Stop-Agent
 
-    if ($UpgradeFromV121) {
+    if ($UpgradeFromPublished) {
         # Reject a running replacement with the wrong expected version, then
         # restore the untouched previous payload at the replacement path.
         # This is an isolated payload rollback, not a system-service install.
@@ -470,7 +469,7 @@ try {
         Verify-Access
         Assert-Status (Invoke-Probe '/api/servers' $managed) 200 'Restored previous managed Admin credential'
         Stop-Agent
-        Write-Host 'Published v1.2.1 -> candidate upgrade and rejected-candidate payload rollback passed.'
+        Write-Host 'Published v1.2.4 -> candidate upgrade and rejected-candidate payload rollback passed.'
     }
     if ($AsService) { Write-Host 'Native SCM/systemd service upgrade, installer health gate and rollback passed.' }
     Write-Host "Self-contained Agent ${ExpectedVersion}: clean startup, health/version, Web UI, scoped authentication and replacement-state recovery passed."

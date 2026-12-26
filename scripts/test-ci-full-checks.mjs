@@ -49,7 +49,7 @@ for (const platform of ['win-x64', 'linux-x64']) {
   assert.doesNotMatch(smoke.split(/\n      - name:/)[0], /\bif:|SoakSeconds/);
 }
 const release = fs.readFileSync('.github/workflows/release.yml', 'utf8');
-assert.equal((release.match(/-UpgradeFromV121 -SoakSeconds 120 -AsService/g) || []).length, 2);
+assert.equal((release.match(/-UpgradeFromPublished -SoakSeconds 120 -AsService/g) || []).length, 2);
 assert.match(release, /test-windows-full-installer\.ps1/);
 assert.match(release, /test-linux-full-installer\.sh/);
 assert.doesNotMatch(release, /needs\.scope\.outputs\.full/);

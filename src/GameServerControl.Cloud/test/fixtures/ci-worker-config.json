@@ -1,0 +1,8 @@
+{
+  "GATEWAY_ORIGIN": "https://gateway.example.invalid",
+  "GATEWAY_SHARED_KEY": "ci-only-not-a-real-gateway-key-0000000000",
+  "HOSTS_ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "ACCESS_TEAM_DOMAIN": "https://ci.cloudflareaccess.com",
+  "ACCESS_POLICY_AUD": "ci-audience",
+  "ACCESS_ADMIN_EMAILS": "admin@example.invalid"
+}

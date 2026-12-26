@@ -84,10 +84,14 @@ for (const asset of [
   'GameServerControl-Agent-linux.tar.gz',
   'GameServerControl-Relay-linux.tar.gz',
   'GameServerControl-Install-Windows.ps1',
-  'GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1',
+  'GameServerControl-Bootstrap-Windows.ps1',
   'GameServerControl-Install-Linux.sh',
   'GameServerControl-Install-Relay.sh'
 ]) requireToken(asset, 'Release asset contract changed unexpectedly');
+
+if (workflow.includes('GameServerControl-Install-Cloudflare-Tunnel-Windows.ps1') ||
+    workflow.includes('deploy/cloudflare/install-tunnel-windows.ps1'))
+  throw new Error('Retired tunnel bootstrap must not be a release asset or checksum entry.');
 
 // Reuse the normal Build CI gate to catch broken Cloudflare deployment controls.
 await import('./validate-cloudflare-one-click.mjs');

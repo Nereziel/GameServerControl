@@ -1,5 +1,7 @@
 # Security and Access Hardening Design
 
+> Historical design record. The original Cloudflare single-Agent/protected-origin deployment described below has been superseded by the [current multi-Agent VPS gateway architecture](../../cloudflare-remote-management.md). Do not use the historical Cloudflare credentials or deployment steps for new installations.
+
 ## Goal
 
 Harden GameServerControl administration without breaking local/offline management. The Agent remains the source of truth. Cloudflare is an optional remote access layer, not an authorization authority that can bypass Agent permissions.
