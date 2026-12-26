@@ -359,6 +359,30 @@ jobs:
           -p:IncludeSourceRevisionInInformationalVersion=false
           -o publish/Relay-linux
 
+      - name: Prepare static Rust Relay toolchain
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+
+      - name: Build and test native Relay
+        working-directory: src/GameServerControl.Relay.Native
+        run: |
+          cargo test --locked
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Package native Relay with .NET fallback
+        run: bash scripts/package-native-relay.sh publish/Relay-linux src/GameServerControl.Relay.Native/target/x86_64-unknown-linux-musl/release/gameservercontrol-relay-native
+
+      - name: Verify native Relay package and real firewall reconciliation
+        run: |
+          sudo unshare --net bash -c '
+            set -e
+            ip link set lo up
+            sysctl -qw net.ipv4.ip_forward=1
+            exec python3 "$1" "$2"
+          ' _ "$PWD/scripts/test-native-relay-netfilter.py" "$PWD/publish/Relay-linux"
+
       - name: Exercise packaged Linux Agent
         shell: pwsh
         run: |

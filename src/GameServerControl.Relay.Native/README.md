@@ -1,8 +1,8 @@
-# Native Relay preview (Rust)
+# Native Linux Relay (Rust)
 
-This side-by-side candidate is **not the production Relay package yet**. It is
-benchmarked against the optimized .NET Relay on identical Linux runners before
-a packaging switch is considered.
+The standard installer-defined Tailnet HTTP Relay uses this statically linked Rust
+implementation. The .NET Relay remains in the same package as a compatibility
+fallback for custom hosting/TLS configuration.
 
 - Single-threaded asynchronous HTTP control API; bounded blocking pool for
   serialized firewall commands. No game payload passes through this process.
@@ -14,12 +14,14 @@ a packaging switch is considered.
 - The prototype refuses unsupported HTTPS binds rather than silently serving
   HTTP. Custom TLS deployments must remain on .NET until equivalent support
   is implemented or TLS is terminated by an explicitly configured proxy.
-- No installer/service changes in this preview. Do not copy the candidate
-  binary over a production Relay without testing its exact configuration.
+- Existing service path and state format are preserved. Set `Relay__Implementation=dotnet`
+  in /etc/gameservercontrol-relay.env and restart to explicitly use the .NET fallback;
+  auto is the default.
 - Resource CI uses fake iptables tools in an isolated Linux network namespace,
   compares RSS/PSS and CPU with identical control traffic and smoke-tests the
-  API. It does not measure real game packet throughput, kernel conntrack memory,
+  API. Separate real-netfilter tests exercise package migration and repair. Neither
+  measures real game packet throughput, kernel conntrack memory,
   or Tailscale itself.
 
-Build: `cargo build --release --locked` (after committing the initial lockfile).
+Build: `cargo build --release --locked --target x86_64-unknown-linux-musl`.
 Tests: `cargo test --locked`.

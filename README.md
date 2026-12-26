@@ -269,14 +269,20 @@ immediately. If `iptables-save` is absent or uses a different backend
 checks. An alternative binary can be configured with
 `Relay:IptablesSavePath`.
 
-The Relay uses workstation GC with a moderate memory-conservation setting
-and a single Kestrel I/O queue. These defaults are specific to its small
-control API; game packet throughput, Agent settings, TLS support, and firewall
-recovery cadence are unchanged. Compare resource usage using
-`scripts/measure-relay.py` with two self-contained Linux packages and fake
-firewall commands in a disposable network namespace. The Relay profile CI
-runs this comparison on Relay changes. RSS includes mapped/shared pages;
-PSS is a better estimate of the process's proportional memory usage.
+For standard installer-configured Tailnet HTTP, the Linux Relay package uses
+a statically linked Rust control-plane executable. The existing service path,
+API token, state file and managed netfilter chains stay unchanged. The package
+also contains the optimized .NET implementation (workstation GC, moderate
+memory conservation and one Kestrel I/O queue). Custom ASP.NET/Kestrel/TLS
+hosting keeps using .NET automatically. Set `Relay__Implementation=dotnet`
+in `/etc/gameservercontrol-relay.env` and restart the service to explicitly opt
+out; `auto` is the default and is preserved on installer upgrades.
+
+See [native Relay](src/GameServerControl.Relay.Native/README.md) for profiling
+and compatibility details. CI measures both implementations with identical
+control API traffic and fake firewall commands, and exercises the packaged
+Relay against actual iptables in an isolated network namespace. The Linux
+kernel still handles game packets directly.
 
 ## Multiple physical computers (Multi-Agent)
 
