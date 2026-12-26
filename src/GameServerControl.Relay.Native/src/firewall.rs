@@ -1,4 +1,6 @@
-use crate::{Port, Protocol, Route};
+use crate::{Port, Protocol, Route, SecuritySettings};
+use std::io::Write;
+use serde_json::{Value, json};
 use std::net::Ipv4Addr;
 use std::process::Command;
 
@@ -14,6 +16,8 @@ pub struct Firewall {
     pub public: String,
     pub tailscale: String,
     pub allow_non_tailscale: bool,
+    pub security: Option<SecuritySettings>,
+    pub restore_executable: Option<String>,
     backend_matches: Option<bool>,
     cached: Option<(Vec<Route>, String)>,
 }
@@ -86,7 +90,7 @@ pub fn stable_snapshot(output: &str) -> Option<String> {
 impl Firewall {
     pub fn new(executable: String, save_executable: String, public: String, tailscale: String, allow_non_tailscale: bool) -> Self {
         Self { executable, save_executable, public, tailscale, allow_non_tailscale,
-            backend_matches: None, cached: None }
+            security: None, restore_executable: None, backend_matches: None, cached: None }
     }
 
     fn output(exe: &str, args: &[&str]) -> Result<(bool, String)> {
@@ -116,7 +120,13 @@ impl Firewall {
         if self.backend_matches != Some(true) { return None; }
         let (ok, text) = Self::output(&self.save_executable, &[]).ok()?;
         if !ok { return None; }
-        stable_snapshot(&text)
+        let mut fingerprint = stable_snapshot(&text)?;
+        if self.security.as_ref().is_some_and(|s| s.strict_forwarding) {
+            let (ok, guard) = Self::output("nft", &["list", "table", "inet", "gsc_relay_guard"]).ok()?;
+            if !ok { return None; }
+            fingerprint.push_str(&guard);
+        }
+        Some(fingerprint)
     }
 
     fn chain(&self, table: Option<&str>, chain: &str) -> Result<()> {
@@ -142,6 +152,21 @@ impl Firewall {
         Ok(())
     }
 
+    pub fn security_tool(&self, action: &str, routes: &[Route]) -> Result<Value> {
+        let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("firewall-security.py");
+        let body = json!({"iptables": self.executable, "iptablesSave": self.save_executable,
+            "iptablesRestore": self.restore_executable, "publicInterface": self.public, "tailscaleInterface": self.tailscale,
+            "settings": self.security.clone().unwrap_or_default(), "routes": routes});
+        let mut child = Command::new("python3").arg(path).arg(action)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        child.stdin.take().ok_or("Missing helper stdin")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).into_owned()); }
+        if action == "apply" { return Ok(Value::Null); }
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+    }
+
     pub fn ensure(&mut self, routes: &[Route]) -> Result<()> {
         // Snapshot comparisons are tied to the desired state, not just rules.
         if self.cached.as_ref().is_some_and(|(desired, _)| desired == routes) {
@@ -159,6 +184,9 @@ impl Firewall {
             return Err("Relay interfaces are required.".into());
         }
         self.cached = None;
+        if self.security.is_some() {
+            self.security_tool("apply", routes)?;
+        } else {
         self.chain(Some("nat"), DNAT)?;
         self.chain(Some("nat"), SNAT)?;
         self.chain(None, FWD)?;
@@ -189,6 +217,7 @@ impl Firewall {
                     "-d", &route.target_address, "--dport", &target, "-m", "conntrack",
                     "--ctstate", "NEW,ESTABLISHED,RELATED", "-m", "comment", "--comment", &comment, "-j", "ACCEPT"])?;
             }
+        }
         }
         if let Some(snapshot) = self.snapshot() {
             self.cached = Some((routes.to_vec(), snapshot));

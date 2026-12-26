@@ -42,3 +42,37 @@ a 34-second idle sampling window:
 These observations are not a production VPS guarantee; they exclude other
 processes, kernel networking and Tailscale. CI also passed the real-netfilter
 package migration, repair, restart and fallback test in an isolated namespace.
+
+### VPS firewall security
+
+In Agent WebUI → System → Network & Relay, open **Relay firewall security**.
+Settings are VPS-wide (all Agents using the same Relay token). The authenticated
+`GET/PUT /api/security` endpoint is available on both the Rust and .NET hosts.
+Upgrade all Agents before enabling leases. Old Agents and old Relay hosts remain
+compatible with the existing route API; an unconfigured VPS retains legacy forwarding.
+
+* Strict forwarding requires `python3`, `nft` and the matching
+  `iptables-{nft,legacy}-restore` program. It uses an independent nftables
+  forward hook to deny unapproved public-interface ↔ Tailscale traffic, even
+  if Tailscale moves an ACCEPT rule ahead of the iptables rules. Do not enable
+  this mode on a shared exit node/subnet router unless this restriction is desired.
+* VPS destination IPv4 is the IPv4 seen on ingress (may be private behind a
+  provider NAT), not the DNS name or the Agent's displayed public address.
+* Lease 0 disables expiry; 90–3600 seconds requires strict forwarding. 300
+  seconds is a reasonable starting point. Updated Agents renew through their
+  regular idempotent route PUT. The 30-second reconciliation loop removes
+  expired routes, including existing forwarded flows in strict mode. After a
+  restart saved routes are inactive until their Agent renews. The timeout is
+  enforced by the running Relay; systemd restarts it after process failure.
+* The state file remains compatible; VPS settings are stored next to it in
+  `routes.json.security.json`. Both implementations read the same file.
+  Explicitly disable strict mode before downgrading to a version that predates
+  this feature (older versions cannot manage the independent guard).
+* Saving the security settings opts into per-table `iptables-restore --noflush`
+  transactions; strict mode temporarily installs a deny guard before updating
+  tables and opens approved paths only after they succeed. On error the Relay
+  attempts to restore its previous desired rules; never changes global policies
+  or flushes a foreign chain. The helper is short-lived, not a resident process.
+* Diagnostics list intended active/inactive routes, guard presence and possible
+  mixed-backend conflicts; they do not prove reachability through every external
+  firewall. No global firewall or Tailscale settings are changed automatically.

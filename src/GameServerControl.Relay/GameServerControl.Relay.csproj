@@ -10,6 +10,7 @@
     <RootNamespace>GameServerControl.Relay</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="firewall-security.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="3" />
     <ProjectReference Include="..\GameServerControl.Shared\GameServerControl.Shared.csproj" />
   </ItemGroup>
