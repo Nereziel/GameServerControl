@@ -36,3 +36,55 @@ if (failures.length) {
 }
 
 console.log('Global Settings ownership contract OK.');
+
+// Exercise the new security screen with mocked browser/API state. A stale
+// response or a stale control from another Agent must never be able to save.
+const { default: vm } = await import('node:vm');
+const { default: assert } = await import('node:assert/strict');
+const start = relayUi.indexOf('async function renderRelaySecurity(mount)');
+const end = relayUi.indexOf('/* Public VPS relay controls.',start);
+assert.ok(start>=0&&end>start);
+const mount={isConnected:true,dataset:{},innerHTML:''};
+const controls={'#relaySecuritySettings':mount,'#relayStrict':{checked:true},
+  '#relayDestIp':{value:'198.51.100.1'},'#relayLease':{value:'300'}};
+const calls=[],pending=[],toasts=[];
+const context={window:{},HOST_SWITCH_EPOCH:1,isReadOnly:()=>false,$:key=>controls[key],
+  api:(url,opts)=>{calls.push({url,opts});return new Promise(resolve=>pending.push(resolve))},
+  esc:x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),
+  uiAction:name=>`data-gsc-action="${name}"`,relayDisplayRange:(a,b)=>a===b||b==null?String(a):a+'-'+b,
+  toast:(...args)=>toasts.push(args),renderGlobalSettings:async()=>{}};
+vm.createContext(context);
+vm.runInContext(relayUi.slice(start,end),context);
+const info={settings:{strictForwarding:true,publicIpv4:'198.51.100.1',leaseSeconds:300},
+  diagnostics:{backend:'nf_tables',guardPresent:true,forwardPolicy:'DROP',warnings:['<unsafe>']},
+  activeRoutes:[{serverId:'<world>',targetAddress:'100.64.10.2',ports:[{protocol:'Udp',publicPort:7777,targetPort:8888}]}],
+  inactiveRoutes:[]};
+let rendering=context.renderRelaySecurity(mount);
+pending.shift()(info);
+await rendering;
+assert.ok(mount.innerHTML.includes('id="relayStrict"')&&mount.innerHTML.includes('value="300"'));
+assert.ok(mount.innerHTML.includes('&lt;world&gt;')&&mount.innerHTML.includes('&lt;unsafe&gt;'));
+assert.equal(mount.dataset.relayEpoch,'1');
+let saving=context.window.saveRelaySecurity();
+assert.deepEqual(JSON.parse(calls.at(-1).opts.body),info.settings);
+pending.shift()(info.settings);
+await saving;
+assert.equal(toasts.at(-1)[1],'ok');
+controls['#relayLease'].value='10';
+await context.window.saveRelaySecurity();
+assert.equal(toasts.at(-1)[1],'err');
+const before=calls.length;
+context.HOST_SWITCH_EPOCH=2;
+await context.window.saveRelaySecurity();
+assert.equal(calls.length,before,'stale host must not receive a save');
+rendering=context.renderRelaySecurity(mount);
+context.HOST_SWITCH_EPOCH=3;
+pending.shift()(info);
+await rendering;
+assert.equal(mount.dataset.relayEpoch,undefined,'stale response must not arm a save');
+console.log('Relay security UI validation, escaping, payload and host-switch protection passed.');
+context.isReadOnly=()=>true;
+mount.dataset.relayEpoch=String(context.HOST_SWITCH_EPOCH);
+const readOnlyBefore=calls.length;
+await context.window.saveRelaySecurity();
+assert.equal(calls.length,readOnlyBefore,'ReadOnly must not send a security mutation');

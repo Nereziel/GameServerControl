@@ -31,6 +31,7 @@ builder.Services.ConfigureHttpJsonOptions(o =>
     o.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
 });
 builder.Services.AddSingleton<RelayStateStore>();
+builder.Services.AddSingleton<RelaySecurityState>();
 builder.Services.AddSingleton<IptablesRelay>();
 builder.Services.AddHostedService<RelayReconciler>();
 
@@ -71,7 +72,7 @@ app.MapGet("/api/routes/{serverId}", (string serverId, RelayStateStore store) =>
 });
 
 app.MapPut("/api/routes/{serverId}", async (string serverId, RelayRouteDefinition definition,
-    RelayStateStore store, IptablesRelay iptables, CancellationToken ct) =>
+    RelayStateStore store, IptablesRelay iptables, RelaySecurityState security, CancellationToken ct) =>
 {
     if (!string.Equals(serverId, definition.ServerId, StringComparison.OrdinalIgnoreCase))
         return Results.BadRequest(new { error = "Route serverId must match the URL." });
@@ -83,6 +84,7 @@ app.MapPut("/api/routes/{serverId}", async (string serverId, RelayRouteDefinitio
     {
         if (app.Lifetime.ApplicationStopping.IsCancellationRequested)
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        var before = security.Renew(serverId);
         try
         {
             var existing = store.Get(serverId);
@@ -90,7 +92,7 @@ app.MapPut("/api/routes/{serverId}", async (string serverId, RelayRouteDefinitio
             {
                 // Agent reconnects can resend the same desired route. Keep the
                 // persisted state untouched but still verify and repair drift.
-                await iptables.EnsureAsync(store.Snapshot(), ct);
+                await iptables.EnsureAsync(security.Active(store.Snapshot()), ct);
                 return Results.Ok(definition);
             }
 
@@ -98,18 +100,24 @@ app.MapPut("/api/routes/{serverId}", async (string serverId, RelayRouteDefinitio
                 .Where(r => !string.Equals(r.ServerId, serverId, StringComparison.OrdinalIgnoreCase))
                 .Append(definition)
                 .ToArray();
-            await iptables.RebuildAsync(routes, ct);
+            iptables.Validate(routes);
+            await iptables.RebuildAsync(security.Active(routes), ct);
             store.Replace(routes);
             return Results.Ok(definition);
         }
-        catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
-        catch (Exception ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status502BadGateway); }
+        catch (ArgumentException ex) { security.Restore(serverId, before); return Results.BadRequest(new { error = ex.Message }); }
+        catch (Exception ex)
+        {
+            security.Restore(serverId, before);
+            try { await iptables.RebuildAsync(security.Active(store.Snapshot()), CancellationToken.None); } catch { }
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status502BadGateway);
+        }
     }
     finally { mutationGate.Release(); }
 });
 
 app.MapDelete("/api/routes/{serverId}", async (string serverId, RelayStateStore store,
-    IptablesRelay iptables, CancellationToken ct) =>
+    IptablesRelay iptables, RelaySecurityState security, CancellationToken ct) =>
 {
     await mutationGate.WaitAsync(ct);
     try
@@ -121,11 +129,65 @@ app.MapDelete("/api/routes/{serverId}", async (string serverId, RelayStateStore 
         if (routes.Length == existing.Length) return Results.NoContent();
         try
         {
-            await iptables.RebuildAsync(routes, ct);
+            await iptables.RebuildAsync(security.Active(routes), ct);
             store.Replace(routes);
+            security.Forget(serverId);
             return Results.NoContent();
         }
-        catch (Exception ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status502BadGateway); }
+        catch (Exception ex)
+        {
+            try { await iptables.RebuildAsync(security.Active(store.Snapshot()), CancellationToken.None); } catch { }
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status502BadGateway);
+        }
+    }
+    finally { mutationGate.Release(); }
+});
+
+app.MapGet("/api/security", async (RelayStateStore store, RelaySecurityState security, IptablesRelay iptables, CancellationToken ct) =>
+{
+    await mutationGate.WaitAsync(ct);
+    try
+    {
+        var all = store.Snapshot();
+        var active = security.Active(all);
+        return Results.Ok(new { settings = security.Settings, transactional = security.Configured,
+            activeRoutes = active, inactiveRoutes = all.Where(r => !active.Contains(r)),
+            diagnostics = await iptables.SecurityDiagnosticsAsync(active, ct) });
+    }
+    finally { mutationGate.Release(); }
+});
+
+app.MapPut("/api/security", async (RelaySecuritySettings settings, RelayStateStore store,
+    RelaySecurityState security, IptablesRelay iptables, CancellationToken ct) =>
+{
+    try { RelaySecurityState.Validate(settings); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    await mutationGate.WaitAsync(ct);
+    try
+    {
+        if (app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        var previous = security.Settings;
+        var wasConfigured = security.Configured;
+        security.Settings = settings;
+        security.Configured = true;
+        try
+        {
+            await iptables.RebuildAsync(security.Active(store.Snapshot()), ct);
+            security.Persist();
+            return Results.Ok(settings);
+        }
+        catch (Exception ex)
+        {
+            security.Settings = previous;
+            try { await iptables.RebuildAsync(security.Active(store.Snapshot()), CancellationToken.None); } catch { }
+            if (!wasConfigured)
+            {
+                security.Configured = false;
+                try { await iptables.RebuildAsync(security.Active(store.Snapshot()), CancellationToken.None); } catch { }
+            }
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status502BadGateway);
+        }
     }
     finally { mutationGate.Release(); }
 });

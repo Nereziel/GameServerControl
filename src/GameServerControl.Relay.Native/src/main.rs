@@ -6,7 +6,7 @@ use axum::{Json, Router, extract::{DefaultBodyLimit, Path as ApiPath, Request, S
 use firewall::Firewall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{env, fs, io::Write, path::{Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{env, fs, io::Write, path::{Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}, collections::HashMap};
 use subtle::ConstantTimeEq;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{net::TcpListener, sync::Mutex};
@@ -34,6 +34,40 @@ struct Route {
     #[serde(alias="ServerId")] server_id: String,
     #[serde(alias="TargetAddress")] target_address: String,
     #[serde(alias="Ports")] ports: Vec<Port>,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecuritySettings {
+    #[serde(alias = "StrictForwarding")] strict_forwarding: bool,
+    #[serde(alias = "PublicIpv4")] public_ipv4: Option<String>,
+    #[serde(alias = "LeaseSeconds")] lease_seconds: u64,
+}
+impl SecuritySettings {
+    fn validate(&self) -> Result<()> {
+        if self.lease_seconds != 0 && !(90..=3600).contains(&self.lease_seconds) {
+            return Err("Lease must be disabled (0) or between 90 and 3600 seconds.".into());
+        }
+        if let Some(ip) = &self.public_ipv4 {
+            let parsed: std::net::Ipv4Addr = ip.parse().map_err(|_| "Public IPv4 must be a canonical IPv4 address.")?;
+            if parsed.is_unspecified() || parsed.to_string() != *ip {
+                return Err("Public IPv4 must be a canonical IPv4 address.".into());
+            }
+        }
+        if self.lease_seconds != 0 && !self.strict_forwarding {
+            return Err("Agent leases require strict forwarding.".into());
+        }
+        if self.strict_forwarding && self.public_ipv4.is_none() {
+            return Err("Strict forwarding requires the VPS destination IPv4.".into());
+        }
+        Ok(())
+    }
+}
+fn security_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".security.json");
+    PathBuf::from(name)
 }
 
 struct Config {
@@ -84,8 +118,18 @@ impl Config {
         let save_default = if Path::new(&iptables).is_absolute() {
             Path::new(&iptables).with_file_name("iptables-save").to_string_lossy().into_owned()
         } else { "iptables-save".into() };
-        let fw = Firewall::new(iptables, read("iptablessavepath", &save_default), read("publicinterface", ""),
+        let mut fw = Firewall::new(iptables, read("iptablessavepath", &save_default), read("publicinterface", ""),
             read("tailscaleinterface", "tailscale0"), read("allownontailscaletargets", "false").eq_ignore_ascii_case("true"));
+        fw.restore_executable = values.get("iptablesrestorepath").cloned();
+        match fs::read(security_path(&state)) {
+            Ok(raw) => {
+                let settings: SecuritySettings = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                settings.validate()?;
+                fw.security = Some(settings);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
         if fw.public.trim().is_empty() || fw.tailscale.trim().is_empty() { return Err("Relay interfaces are required.".into()); }
         Ok(Self { bind, token, state, fw })
     }
@@ -109,7 +153,7 @@ fn sort_routes(routes: &mut Routes) {
     routes.sort_by_cached_key(|r| r.server_id.to_ascii_lowercase());
 }
 
-fn persist(path: &Path, routes: &Routes) -> Result<()> {
+fn persist<T: Serialize>(path: &Path, routes: &T) -> Result<()> {
     let parent = path.parent().ok_or("Missing state file directory")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
@@ -120,7 +164,18 @@ fn persist(path: &Path, routes: &Routes) -> Result<()> {
     Ok(())
 }
 
-struct Engine { firewall: Firewall, path: PathBuf, routes: Routes }
+struct Engine { firewall: Firewall, path: PathBuf, routes: Routes, renewed: HashMap<String, Instant> }
+impl Engine {
+    fn active(&self, routes: &[Route]) -> Routes {
+        let lease = self.firewall.security.as_ref().map_or(0, |s| s.lease_seconds);
+        routes.iter().filter(|r| lease == 0 || self.renewed.get(&r.server_id.to_ascii_lowercase())
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(lease))).cloned().collect()
+    }
+    fn repair(&mut self) {
+        let active = self.active(&self.routes);
+        if let Err(e) = self.firewall.rebuild(&active) { eprintln!("Relay rollback failed: {e}"); }
+    }
+}
 
 #[derive(Clone)]
 struct App {
@@ -174,9 +229,17 @@ async fn mutate(app: App, id: String, definition: Option<Route>) -> Response {
         if let Some(new) = &definition {
             if let Some(idx) = existing {
                 if &new_routes[idx] == new {
-                    return match engine.firewall.ensure(&new_routes) {
+                    let key = id.to_ascii_lowercase();
+                    let previous = engine.renewed.insert(key.clone(), Instant::now());
+                    let active = engine.active(&new_routes);
+                    return match engine.firewall.ensure(&active) {
                         Ok(()) => Json(new.clone()).into_response(),
-                        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+                        Err(e) => {
+                            if let Some(time) = previous { engine.renewed.insert(key, time); }
+                            else { engine.renewed.remove(&key); }
+                            engine.repair();
+                            error(StatusCode::BAD_GATEWAY, e)
+                        },
                     };
                 }
                 new_routes.remove(idx);
@@ -191,7 +254,14 @@ async fn mutate(app: App, id: String, definition: Option<Route>) -> Response {
         if let Err(e) = firewall::validate(&new_routes, engine.firewall.allow_non_tailscale) {
             return error(StatusCode::BAD_REQUEST, e);
         }
-        if let Err(e) = engine.firewall.rebuild(&new_routes).and_then(|_| persist(&engine.path, &new_routes)) {
+        let key = id.to_ascii_lowercase();
+        let previous = if definition.is_some() { engine.renewed.insert(key.clone(), Instant::now()) }
+            else { engine.renewed.remove(&key) };
+        let active = engine.active(&new_routes);
+        if let Err(e) = engine.firewall.rebuild(&active).and_then(|_| persist(&engine.path, &new_routes)) {
+            if let Some(time) = previous { engine.renewed.insert(key, time); }
+            else { engine.renewed.remove(&key); }
+            engine.repair();
             return error(StatusCode::BAD_GATEWAY, e);
         }
         engine.routes = new_routes.clone();
@@ -212,6 +282,48 @@ async fn put_route(State(app): State<App>, ApiPath(id): ApiPath<String>, body: s
 
 async fn delete_route(State(app): State<App>, ApiPath(id): ApiPath<String>) -> Response { mutate(app, id, None).await }
 
+async fn get_security(State(app): State<App>) -> Response {
+    let guard = app.engine.clone().lock_owned().await;
+    match tokio::task::spawn_blocking(move || {
+        let engine = guard;
+        let active = engine.active(&engine.routes);
+        let inactive: Routes = engine.routes.iter().filter(|r| !active.contains(r)).cloned().collect();
+        let diagnostics = engine.firewall.security_tool("diagnostics", &active).unwrap_or_else(|e|
+            json!({"backend":"unknown","guardPresent":false,"warnings":[e]}));
+        Json(json!({"settings": engine.firewall.security.clone().unwrap_or_default(),
+            "transactional": engine.firewall.security.is_some(), "activeRoutes": active,
+            "inactiveRoutes": inactive, "diagnostics": diagnostics})).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn put_security(State(app): State<App>, Json(settings): Json<SecuritySettings>) -> Response {
+    if let Err(e) = settings.validate() { return error(StatusCode::BAD_REQUEST, e); }
+    let guard = app.engine.clone().lock_owned().await;
+    if app.stopping.load(Ordering::Acquire) { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+    match tokio::task::spawn_blocking(move || {
+        let mut engine = guard;
+        let previous = engine.firewall.security.clone();
+        engine.firewall.security = Some(settings.clone());
+        let active = engine.active(&engine.routes);
+        if let Err(e) = engine.firewall.rebuild(&active).and_then(|_| persist(&security_path(&engine.path), &settings)) {
+            engine.firewall.security = Some(previous.clone().unwrap_or_default());
+            engine.repair();
+            if previous.is_none() {
+                engine.firewall.security = None;
+                engine.repair();
+            }
+            return error(StatusCode::BAD_GATEWAY, e);
+        }
+        Json(settings).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn signal(app: App) {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("Register SIGTERM");
     tokio::select! { _ = terminate.recv() => (), _ = tokio::signal::ctrl_c() => () }
@@ -226,7 +338,7 @@ async fn run() -> Result<()> {
     let app = App {
         token: config.token.into_bytes().into(), public: config.fw.public.clone(),
         tailscale: config.fw.tailscale.clone(), view: Arc::new(RwLock::new(routes.clone())),
-        engine: Arc::new(Mutex::new(Engine { firewall: config.fw, path: config.state, routes })),
+        engine: Arc::new(Mutex::new(Engine { firewall: config.fw, path: config.state, routes, renewed: HashMap::new() })),
         stopping: Arc::new(AtomicBool::new(false)),
     };
     // First repair immediately, then keep the existing 30-second recovery loop.
@@ -237,7 +349,7 @@ async fn run() -> Result<()> {
             if bg.stopping.load(Ordering::Acquire) { break; }
             let result = tokio::task::spawn_blocking(move || {
                 let mut engine = guard;
-                let desired = engine.routes.clone();
+                let desired = engine.active(&engine.routes);
                 engine.firewall.ensure(&desired)
             }).await;
             if !matches!(result, Ok(Ok(()))) { eprintln!("Relay firewall reconciliation failed: {result:?}"); }
@@ -246,6 +358,7 @@ async fn run() -> Result<()> {
     });
     let server = Router::new()
         .route("/api/health", get(health)).route("/api/routes", get(list_routes))
+        .route("/api/security", get(get_security).put(put_security))
         .route("/api/routes/{serverId}", get(route).put(put_route).delete(delete_route))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), authorized))

@@ -20,6 +20,17 @@ public static class AgentSettingsEndpoints
             catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
         }).RequireAuthorization("admin");
 
+        api.MapGet("/settings/public-relay/security", async (PublicRelayManager relay, CancellationToken ct) =>
+        {
+            var result = await relay.GetSecurityAsync(ct);
+            return Results.Content(result.Body, "application/json", statusCode: result.Status);
+        }).RequireAuthorization("admin");
+        api.MapPut("/settings/public-relay/security", async (RelaySecuritySettings settings, PublicRelayManager relay, CancellationToken ct) =>
+        {
+            var result = await relay.SaveSecurityAsync(settings, ct);
+            return Results.Content(result.Body, "application/json", statusCode: result.Status);
+        }).RequireAuthorization("admin");
+
         return api;
     }
 }

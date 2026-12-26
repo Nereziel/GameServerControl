@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using GameServerControl.Shared;
 
 namespace GameServerControl.Relay;
@@ -12,6 +14,8 @@ public sealed class IptablesRelay
 
     private readonly string _iptables;
     private readonly string _iptablesSave;
+    private readonly string? _iptablesRestore;
+    private readonly RelaySecurityState? _security;
     private string? _verifiedRulesetFingerprint;
     private RelayRouteDefinition[]? _verifiedRoutes;
     private bool _backendChecked;
@@ -24,7 +28,7 @@ public sealed class IptablesRelay
 
     private sealed record Rule(string? Table, string Chain, string[] Args);
 
-    public IptablesRelay(IConfiguration configuration, ILogger<IptablesRelay> logger)
+    public IptablesRelay(IConfiguration configuration, ILogger<IptablesRelay> logger, RelaySecurityState? security = null)
     {
         _iptables = configuration["Relay:IptablesPath"] ?? "iptables";
         _iptablesSave = configuration["Relay:IptablesSavePath"] ??
@@ -35,6 +39,8 @@ public sealed class IptablesRelay
         _tailscaleInterface = configuration["Relay:TailscaleInterface"] ?? "tailscale0";
         _allowNonTailscaleTargets = bool.TryParse(configuration["Relay:AllowNonTailscaleTargets"], out var allow) && allow;
         _logger = logger;
+        _security = security;
+        _iptablesRestore = configuration["Relay:IptablesRestorePath"];
     }
 
     public string PublicInterface => _publicInterface;
@@ -84,7 +90,14 @@ public sealed class IptablesRelay
     {
         _verifiedRulesetFingerprint = null;
         _verifiedRoutes = null;
-        var anchor = await EnsureInfrastructureAsync(ct);
+        var anchor = "FORWARD";
+        if (_security?.Configured == true)
+        {
+            await SecurityToolAsync("apply", routes, ct);
+        }
+        else
+        {
+        anchor = await EnsureInfrastructureAsync(ct);
         // Rebuild our own chains on drift to remove obsolete DNAT rules
         // left by an interrupted mutation.
         await RunAsync(new[] { "-t", "nat", "-F", DnatChain }, true, ct);
@@ -92,6 +105,7 @@ public sealed class IptablesRelay
         await RunAsync(new[] { "-F", ForwardChain }, true, ct);
         foreach (var rule in BuildRules(routes))
             await AppendRuleAsync(rule, ct);
+        }
 
         // Establish the baseline after a successful explicit rebuild, rather
         // than rebuilding again at the next 30-second tick.
@@ -126,7 +140,14 @@ public sealed class IptablesRelay
 
             var result = await RunToolAsync(_iptablesSave, Array.Empty<string>(), false, ct);
             if (result.ExitCode != 0) return null;
-            return RelayRulesetFingerprint.Compute(result.Output);
+            var fingerprint = RelayRulesetFingerprint.Compute(result.Output);
+            if (fingerprint is not null && _security?.Settings.StrictForwarding == true)
+            {
+                var guard = await RunToolAsync("nft", ["list", "table", "inet", "gsc_relay_guard"], false, ct);
+                if (guard.ExitCode != 0) return null;
+                fingerprint += guard.Output;
+            }
+            return fingerprint;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException
                                    or InvalidOperationException)
@@ -135,6 +156,36 @@ public sealed class IptablesRelay
             // old reconciliation behavior, not a false cached success.
             return null;
         }
+    }
+
+
+    public async Task<JsonElement> SecurityDiagnosticsAsync(RelayRouteDefinition[] routes, CancellationToken ct)
+    {
+        try
+        {
+            var json = await SecurityToolAsync("diagnostics", routes, ct);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.Clone();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return JsonSerializer.SerializeToElement(new { backend = "unknown", guardPresent = false, warnings = new[] { ex.Message } });
+        }
+    }
+
+    private async Task<string> SecurityToolAsync(string action, RelayRouteDefinition[] routes, CancellationToken ct)
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        options.Converters.Add(new JsonStringEnumConverter());
+        var data = JsonSerializer.Serialize(new
+        {
+            iptables = _iptables, iptablesSave = _iptablesSave, iptablesRestore = _iptablesRestore,
+            publicInterface = _publicInterface, tailscaleInterface = _tailscaleInterface,
+            settings = _security?.Settings ?? new RelaySecuritySettings(), routes
+        }, options);
+        var helper = Path.Combine(AppContext.BaseDirectory, "firewall-security.py");
+        var result = await RunToolAsync("python3", [helper, action], true, ct, data);
+        return result.Output;
     }
 
     public bool IpForwardingEnabled()
@@ -146,7 +197,7 @@ public sealed class IptablesRelay
         catch { return false; }
     }
 
-    private void Validate(RelayRouteDefinition[] routes)
+    public void Validate(RelayRouteDefinition[] routes)
     {
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("GameServerControl Relay requires Linux.");
@@ -303,7 +354,7 @@ public sealed class IptablesRelay
         => RunToolAsync(_iptables, args, throwOnError, ct);
 
     private static async Task<(int ExitCode, string Output)> RunToolAsync(
-        string executable, IEnumerable<string> args, bool throwOnError, CancellationToken ct)
+        string executable, IEnumerable<string> args, bool throwOnError, CancellationToken ct, string? input = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -311,6 +362,7 @@ public sealed class IptablesRelay
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            RedirectStandardInput = input is not null,
             CreateNoWindow = true
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
@@ -318,7 +370,17 @@ public sealed class IptablesRelay
         using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {executable}.");
         var stdout = process.StandardOutput.ReadToEndAsync(ct);
         var stderr = process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct);
+        if (input is not null)
+        {
+            await process.StandardInput.WriteAsync(input.AsMemory(), ct);
+            process.StandardInput.Close();
+        }
+        try { await process.WaitForExitAsync(ct); }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
+        }
         var output = ((await stdout) + (await stderr)).Trim();
         if (throwOnError && process.ExitCode != 0)
             throw new InvalidOperationException($"iptables exited {process.ExitCode}: {output}");

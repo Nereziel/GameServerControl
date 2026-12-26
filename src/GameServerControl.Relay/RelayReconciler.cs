@@ -5,12 +5,14 @@ public sealed class RelayReconciler : BackgroundService
     private readonly RelayStateStore _store;
     private readonly IptablesRelay _iptables;
     private readonly ILogger<RelayReconciler> _logger;
+    private readonly RelaySecurityState _security;
 
-    public RelayReconciler(RelayStateStore store, IptablesRelay iptables, ILogger<RelayReconciler> logger)
+    public RelayReconciler(RelayStateStore store, IptablesRelay iptables, ILogger<RelayReconciler> logger, RelaySecurityState security)
     {
         _store = store;
         _iptables = iptables;
         _logger = logger;
+        _security = security;
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
@@ -43,7 +45,7 @@ public sealed class RelayReconciler : BackgroundService
                 try
                 {
                     stoppingToken.ThrowIfCancellationRequested();
-                    var routes = _store.Snapshot();
+                    var routes = _security.Active(_store.Snapshot());
                     if (first)
                     {
                         await _iptables.RebuildAsync(routes, stoppingToken);

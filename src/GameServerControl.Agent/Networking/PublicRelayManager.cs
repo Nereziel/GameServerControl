@@ -170,6 +170,33 @@ public sealed class PublicRelayManager
         finally { _mutationGate.Release(); }
     }
 
+
+    public async Task<(int Status, string Body)> GetSecurityAsync(CancellationToken ct)
+        => await ProxySecurityAsync(HttpMethod.Get, null, ct);
+
+    public async Task<(int Status, string Body)> SaveSecurityAsync(RelaySecuritySettings settings, CancellationToken ct)
+        => await ProxySecurityAsync(HttpMethod.Put, settings, ct);
+
+    private async Task<(int Status, string Body)> ProxySecurityAsync(HttpMethod method, object? settings, CancellationToken ct)
+    {
+        var global = SnapshotGlobal();
+        if (!global.Configured) return (409, JsonSerializer.Serialize(new { error = "Configure the Relay connection first." }));
+        try
+        {
+            using var response = await SendAsync(method, "/api/security", settings, global, ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return (404, JsonSerializer.Serialize(new { error = "This Relay version does not support security settings. Upgrade the VPS first." }));
+            var body = await response.Content.ReadAsStringAsync(ct);
+            // Do not forward arbitrary HTML or headers from a configured host.
+            using var doc = JsonDocument.Parse(body);
+            return ((int)response.StatusCode, doc.RootElement.GetRawText());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return (502, JsonSerializer.Serialize(new { error = ex.Message }));
+        }
+    }
+
     public PublicRelayServerSettings SettingsFor(string serverId)
     {
         lock (_stateGate)
@@ -411,13 +438,13 @@ public sealed class PublicRelayManager
 
         var target = ResolveTargetAddress(global.TargetAddress);
         var route = BuildRoute(def, settings, target);
-        var desiredHash = JsonSerializer.Serialize(route, JsonOptions);
-        if (_lastApplied.TryGetValue(def.Id, out var last) && last == desiredHash) return;
+        // Periodic idempotent PUT also renews a VPS lease and recovers routes
+        // after a Relay restart. Older Relay versions accept the same request.
 
         using var put = await SendAsync(HttpMethod.Put, $"/api/routes/{Uri.EscapeDataString(RelayRouteId(def.Id))}", route, global, ct);
         if (!put.IsSuccessStatusCode)
             throw new InvalidOperationException(await ResponseErrorAsync(put, ct));
-        _lastApplied[def.Id] = desiredHash;
+        _lastApplied[def.Id] = "on";
     }
 
     private string RelayRouteId(string gameServerId)

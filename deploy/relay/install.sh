@@ -23,6 +23,10 @@ if ! command -v iptables >/dev/null 2>&1; then
   echo "iptables is required (Ubuntu's iptables-nft compatibility layer is supported)." >&2
   exit 1
 fi
+# Optional security settings use a short-lived transaction helper (no resident Python process).
+if ! command -v python3 >/dev/null 2>&1 || ! command -v nft >/dev/null 2>&1; then
+  echo "For Relay security settings, install python3 and nftables. Legacy forwarding remains available." >&2
+fi
 if [[ ! -x "$SOURCE_DIR/GameServerControl.Relay" ]]; then
   echo "GameServerControl.Relay binary not found in $SOURCE_DIR." >&2
   exit 1

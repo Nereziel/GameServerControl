@@ -69,3 +69,11 @@ public record PublicRelayServerStatus(
     string? RelayUrl = null,
     bool ApiTokenConfigured = false,
     string? ConfiguredTargetAddress = null);
+
+/// <summary>VPS-wide settings. LeaseSeconds=0 preserves legacy Agents.
+/// PublicIpv4 is the destination address as received by the VPS (not a DNS name).
+/// </summary>
+public record RelaySecuritySettings(
+    [property: System.Text.Json.Serialization.JsonRequired] bool StrictForwarding = false,
+    string? PublicIpv4 = null,
+    [property: System.Text.Json.Serialization.JsonRequired] int LeaseSeconds = 0);
