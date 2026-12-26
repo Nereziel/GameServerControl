@@ -25,3 +25,20 @@ fallback for custom hosting/TLS configuration.
 
 Build: `cargo build --release --locked --target x86_64-unknown-linux-musl`.
 Tests: `cargo test --locked`.
+
+## Reference measurement
+
+The static musl package was compared to the optimized .NET fallback on the
+same hosted Ubuntu runner (CI run 51867823107). With warmed API endpoints and
+a 34-second idle sampling window:
+
+| Metric | Optimized .NET | Static Rust |
+|---|---:|---:|
+| Median idle RSS (MiB) | 87.36 | 1.55 |
+| Median idle PSS (MiB) | 69.56 | 1.54 |
+| CPU seconds for 2000 health requests | 0.89 | 0.06 |
+| Elapsed seconds for 2000 health requests | 0.479 | 0.17 |
+
+These observations are not a production VPS guarantee; they exclude other
+processes, kernel networking and Tailscale. CI also passed the real-netfilter
+package migration, repair, restart and fallback test in an isolated namespace.
